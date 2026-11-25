@@ -396,6 +396,22 @@ function addSideCondition(room, sideId, condition) {
   }
 }
 
+/** The side conditions Court Change exchanges (pokemon-showdown data/moves.ts, courtchange.onHitField); any other condition
+ * stays with its side. Layers are repeated labels, so moving every copy moves the layer count. */
+export const COURT_CHANGE_SIDE_CONDITIONS = Object.freeze(["mist", "lightscreen", "reflect", "spikes", "safeguard", "tailwind", "toxicspikes",
+  "stealthrock", "waterpledge", "firepledge", "grasspledge", "stickyweb", "auroraveil", "luckychant", "gmaxsteelsurge", "gmaxcannonade",
+  "gmaxvinelash", "gmaxwildfire", "gmaxvolcalith"]);
+
+/** Both sides after `-swapsideconditions`: each keeps its unswappable conditions, then receives the other's swappable ones
+ * in their order (the simulator deletes and re-adds them). Works on labels or IDs. */
+export function swapSideConditions(p1, p2) {
+  const swaps = (condition) => COURT_CHANGE_SIDE_CONDITIONS.includes(String(condition ?? "").toLowerCase().replace(/[^a-z0-9]/g, ""));
+  return {
+    p1: [...p1.filter((condition) => !swaps(condition)), ...p2.filter(swaps)],
+    p2: [...p2.filter((condition) => !swaps(condition)), ...p1.filter(swaps)]
+  };
+}
+
 function removeSideCondition(room, sideId, condition) {
   const conditions = room.sideConditions[sideId];
   if (!conditions) return;
@@ -932,6 +948,12 @@ function reduceLine(room, line) {
       if (sideId && effect) removeSideCondition(room, sideId, effect);
       return;
     }
+    case "-swapsideconditions": {
+      const swapped = swapSideConditions(room.sideConditions.p1 ?? [], room.sideConditions.p2 ?? []);
+      room.sideConditions.p1 = swapped.p1;
+      room.sideConditions.p2 = swapped.p2;
+      return;
+    }
     case "-supereffective":
       pushRecent(room.recentLog, "It was super effective.");
       return;
@@ -1026,6 +1048,7 @@ function handleLine(room, line) {
     observeFields(room.field, ["pseudoWeather", ...(/terrain/i.test(args[0]) ? ["terrain"] : [])]);
   }
   if (tag === "-sidestart" || tag === "-sideend") observeFields(room.sideConditions, [sideRefToSideId(args[0])]);
+  if (tag === "-swapsideconditions") observeFields(room.sideConditions, ["p1", "p2"]);
 }
 
 export function splitProtocolPacket(raw) {

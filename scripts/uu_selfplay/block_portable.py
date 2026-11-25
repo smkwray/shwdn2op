@@ -47,6 +47,15 @@ K = Path(__file__).resolve().parent
 WIN = os.name == "nt"
 MAC = sys.platform == "darwin"
 PORT = 8000
+
+
+def lowest_priority():
+    """Lower this process to the lowest CPU priority, never raise it: the idle class on Windows, else at least nice 19. A
+    process already at 19 or 20 (macOS's floor; zsh's BG_NICE puts `nice -n 19 ... &` there) is left alone: an unprivileged
+    priority raise is refused, and at 20 macOS refuses even os.nice(0), so the level is read through psutil."""
+    me = psutil.Process()
+    if WIN:me.nice(psutil.IDLE_PRIORITY_CLASS)
+    elif me.nice() < 19:me.nice(19)
 TEMPS = [1.0, 1.25, 1.5]  # cycled by account, as block.sh
 
 if WIN:

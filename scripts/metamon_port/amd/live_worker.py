@@ -49,7 +49,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 WORKER = ROOT / "scripts" / "metamon-worker.py"
-WORKER_SHA = "917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9"
+WORKER_SHA = json.loads((WORKER.parent / "uu_selfplay/source-pins.json").read_text())["worker"]["sha256"]  # the one worker pin
 KIT = ROOT / "scripts" / "uu_selfplay"  # windowed_attention.py
 WINDOW = 96
 _JOB = None  # kept open for the life of the process (kill-on-close)

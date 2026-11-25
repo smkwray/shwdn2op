@@ -161,8 +161,21 @@ def structural_choice(order, request):
         require(not order.terastallize or bool(active[0].get("canTerastallize")), "official_action")
         return {"kind": "move", "moveSlot": slots[0], "terastallize": bool(order.terastallize)}
     require(isinstance(order.order, Pokemon) and not order.terastallize, "official_action")
+    # Compare both sides through the dex. The decoder stores a cosmetic forme (details "Gastrodon-East") as its dex entry's
+    # species (gastrodon), and keeps a temporary battle forme (Meloetta-Pirouette, Morpeko-Hangry, Aegislash-Blade...)
+    # after the switch-out that reverts it in Showdown's request details: a battle-only forme counts as its out-of-battle
+    # forme. Every other forme is its own entry and stays distinct.
+    from poke_env.data import GenData
+    dex = GenData.from_gen(9).pokedex
+
+    def species(s):
+        entry = dex.get(s)
+        if entry is None:
+            return s
+        parent = entry.get("battleOnly")
+        return to_id_str(parent if isinstance(parent, str) else entry["name"])
     slots = [i + 1 for i, mon in enumerate(request["side"]["pokemon"])
-             if not mon["active"] and Pokemon(gen=9, details=mon["details"]).species == order.order.species]
+             if not mon["active"] and species(Pokemon(gen=9, details=mon["details"]).species) == species(order.order.species)]
     require(len(slots) == 1, "official_action")
     return {"kind": "switch", "switchSlot": slots[0]}
 

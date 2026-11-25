@@ -12,7 +12,7 @@ OUT = ROOT / "tmp/metamon-port"
 CHECKPOINT = OUT / "ckpt/policy_epoch_34.pt"
 COHORT = ROOT / "tmp/shwdn2op-r60-veto-MWis249x/cohort"
 SOURCE = OUT / "fork"  # vendor/metamon assembled with its upstream data (assemble.py build)
-WORKER_SHA = "917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9"
+WORKER_SHA = json.loads((ROOT / "scripts/uu_selfplay/source-pins.json").read_text())["worker"]["sha256"]  # the one worker pin
 CKPT_SHA = "7e7474d5b2ec6624afdeb29a7cf1dc5c84817d5aee8ec39c1d35a153b18df26c"
 DEFAULT_GAMES = ["drew-uu03-b-p2-s3", "alex-uu01-b-p1-s3", "avery-uu01-b-p2-s3"]
 

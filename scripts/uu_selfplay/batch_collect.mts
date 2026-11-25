@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { renameWithRetry } from './rename_retry.js';
 
 const job = JSON.parse(await fs.readFile(process.argv[2]!, 'utf8'));
 const out = path.resolve(job.out);
@@ -63,7 +64,7 @@ const throughput = () => {
     const temp = path.join(out,'throughput.tmp');
     await fs.writeFile(temp,JSON.stringify({startedGames:next,completed,failed,censored,
       wallSeconds:(performance.now()-started)/1000,gamesPerHour:completed*3600000/(performance.now()-started)},null,2));
-    await fs.rename(temp,path.join(out,'throughput.json'));
+    await renameWithRetry(temp,path.join(out,'throughput.json'));
   });
   return writes;
 };

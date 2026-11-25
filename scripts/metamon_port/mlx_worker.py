@@ -22,7 +22,7 @@ import lead_model
 from common import CHECKPOINT, OUT, ROOT, configure_model, digest, setup
 
 WORKER = ROOT / "scripts/metamon-worker.py"
-WORKER_SHA = "917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9"
+WORKER_SHA = json.loads((WORKER.parent / "uu_selfplay/source-pins.json").read_text())["worker"]["sha256"]  # the one worker pin
 SOURCE = OUT / "fork"  # vendor/metamon assembled here; the worker checks its tree against the fork pin
 WEIGHTS = OUT / "kakuna-fp32.safetensors"
 
@@ -52,7 +52,7 @@ def input_digest(obs, rl2, time_idx):
     return h.hexdigest()
 
 
-def install(worker, source, weights, trace=None):
+def install(worker, source, weights, trace=None, ensemble=None):
     """Patch construction/network boundary; optional observation never draws RNG."""
     from mlx_kakuna import MLXKakuna
 
@@ -68,7 +68,11 @@ def install(worker, source, weights, trace=None):
         mx.random.seed(seed)
         self.seed = seed
         self.model = configure_model(source)
-        self.network = MLXKakuna(weights)
+        if ensemble is None:
+            self.network = MLXKakuna(weights)
+        else:
+            from mlx_ensemble import MLXEnsemble
+            self.network = MLXEnsemble(ensemble)
         self.experiment = SimpleNamespace(DEVICE=torch.device("cpu"), caster=contextlib.nullcontext)
         self.wrapper = make_placeholder_env(self.model.observation_space, self.model.action_space)
         self.model.observation_space.reset()
@@ -176,7 +180,11 @@ def main():
     # queue. Held until process exit (including SIGKILL).
     with (OUT / "model.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        install(worker, source, weights, trace)
+        ensemble = None
+        if "--ensemble-config" in sys.argv:
+            from mlx_ensemble import take_config
+            ensemble = take_config(sys.argv)
+        install(worker, source, weights, trace, ensemble=ensemble)
         action_probs.install(worker)  # Optional actionProbabilities on propose replies; sampling unchanged.
         if lead is not None:
             lead_model.install(worker, lead)  # Optional leadModel on the team-preview reply; the random draw unchanged.

@@ -77,6 +77,8 @@ def main():
         raise ValueError('Actor warmup requires generation training and nonnegative updates')
     if a.reward_function and not a.generation_training:
         raise ValueError("Reward override requires qualified generation training")
+    if a.generation_training and not a.reward_function:  # never the base model's default class
+        raise ValueError("Generation training requires an explicit --reward-function")
     if a.training_purpose=="generation" and not (a.generation_training and a.data_manifest and a.panel):
         raise ValueError("Generation training requires the qualified runtime, data manifest and panel")
     if bool(a.data_manifest)!=bool(a.panel):raise ValueError("Data manifest and panel must be supplied together")

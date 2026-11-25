@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calculate, Field, Generations, Move, Pokemon } from "@smogon/calc";
+import { calculate, Field, Generations, Move, Pokemon, toID } from "@smogon/calc";
 import { BattlePokemon, applyAbilityState, calculateDamageScenarios, assessImmediateDamage } from "../mechanics/calcPokemon.js";
-import { Battle, Teams, TeamValidator } from "../battle-agent/nativeSimulator.js";
+import { Battle, Dex, Teams, TeamValidator } from "../battle-agent/nativeSimulator.js";
 import { effectiveSpeed } from "../mechanics/speed.js";
 const { applyRawFrameToRoomMap, roomToSnapshot } = await import(new URL("../../../extension/lib/showdown-parser.js", import.meta.url).href);
 import { buildDamagePreview, buildThreatPreview } from "../prompting/damageNotes.js";
 import { buildSelfActionRecommendation, weightedOpponentReplies } from "../prediction/selfActionRecommender.js";
 import { buildOpponentActionPrediction } from "../prediction/opponentActionPredictor.js";
 import { buildLocalIntelSnapshot, createEphemeralIntelEvaluationContext } from "../history/opponentIntelStore.js";
+import { priorSpeciesId } from "../history/metaPriorStore.js";
 import type { BattleSnapshot, PokemonSnapshot, OpponentPosteriorPreview, OpponentActionPrediction } from "../types.js";
 
 const gen = Generations.get(9);
@@ -222,6 +223,26 @@ test("private request ability and item IDs have the same damage as calculator di
   const clone = new BattlePokemon(gen, "Scizor", { ...options, ability: ids.ability, item: ids.item }).clone().clone();
   assert.equal(clone.ability, "Technician");
   assert.equal(clone.item, "Choice Band");
+});
+
+test("every Gen 9 cosmetic forme has its base species' damage and priors on either side, never a failed evaluation", () => {
+  // The calculator has no entry for a colour forme: Gastrodon-East used to throw in damage notes, so /v1/evaluate failed
+  // for the whole battle and the strip waited forever. Pokéstar props are not playable and have no calculator base.
+  const formes = [...Dex.mod("gen9").species.all()].filter((s) => !s.isNonstandard)
+    .flatMap((s) => (s.cosmeticFormes ?? []).map((forme) => [s.name, forme] as const));
+  assert.ok(formes.length >= 50, `only ${formes.length} cosmetic formes found`);
+  const target = mon("Slowking", "p2");
+  for (const [base, forme] of formes) {
+    const as = (name: string, side: string) => ({ ...mon(base, side), ident: `${side}: ${base}`, species: name, displayName: name });
+    const out = (name: string) => likely(buildDamagePreview(snapshot(as(name, "p1"), target, "Tera Blast"))[0]!.bands);
+    const inc = (name: string) => likely(buildThreatPreview(snapshot({ ...target, ident: "p1: Slowking" }, as(name, "p2")), {
+      moveCandidates: [{ name: "Tera Blast", source: "known" }] })[0]!.currentTarget.bands);
+    assert.deepEqual([out(forme).minPercent, out(forme).maxPercent], [out(base).minPercent, out(base).maxPercent], forme);
+    assert.deepEqual([inc(forme).minPercent, inc(forme).maxPercent], [inc(base).minPercent, inc(base).maxPercent], forme);
+    assert.equal(priorSpeciesId(forme), toID(base), forme);
+  }
+  assert.equal(priorSpeciesId("Rotom-Wash"), "rotomwash");
+  assert.equal(new BattlePokemon(gen, "Minior-Meteor").species.name, "Minior-Meteor");
 });
 
 test("faint replacements have no outgoing preservation or stay-line rewards; living pivots retain them", () => {

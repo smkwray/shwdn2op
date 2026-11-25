@@ -228,18 +228,32 @@ Future model-strength claims are certified through a single-controller campaign 
 - **Ledger** (`campaign.py`). It allows one dev reservation and one held-out reservation per candidate.
   - A candidate is its *typed tensor identity*: a SHA-256 over tensor names, dtypes, shapes and little-endian values.
     Renaming or re-serializing a checkpoint therefore cannot reset its budget.
+  - A fixed equal-weight ensemble hashes its sorted member identities, so reordering cannot reset it either. A plain
+    list of three members is the registered E3 log-mean rule. A `uu-policy-mixture@1` manifest names its combination
+    rule from a closed set (now `equal-weight-arithmetic-probability-mean@1`, two or more members). Different rules
+    over the same members are different candidates.
   - Held-out attempt k is tested at α_k = 0.05 / (k(k+1)), so all attempts together spend at most 0.05.
   - There are no refunds, replacements or namespace resets.
   - A reservation never authorizes panel access.
+  - The same locked, atomic ledger records one exposure receipt before panel access and one terminal receipt
+    (`completed`, `failed`, `censored` or `withdrawn`). An unexposed reservation may only be withdrawn.
+    `--record EVENT --evidence-sha256 SHA256` records these events for the exact reserved candidate and stage.
+    Every outcome keeps its reservation and alpha allocation; events cannot be replaced or reopened.
   - **Boundary.** `reserve` records the binding hashes it is given; it does not recompute the candidate identity from
     a checkpoint, and it does not enforce dev success before a held-out reservation. Both belong to the qualified
     controller. The 0.05 budget covers held-out reservations in this prospective campaign's new ledger; historical
-    tests imported into the ledger are not charged against it.
-- **Inference** (`campaign_inference.py`). A fixed-N exact betting e-value mixture over bounded family scores, with a
-  lower confidence bound found by monotonic inversion. N and the mixture are frozen before results. It is not an
-  optional-stopping guarantee.
-- **Power** (`campaign_power.py`). A synthetic fixed-panel sensitivity check of the actual design. It is planning, not
-  calibration.
+    tests imported into the ledger are not charged against it. Recording a receipt hash does not validate its
+    contents or certify a result; evaluator integration and native qualification remain required.
+- **Inference** (`campaign_inference.py`). The registered paired-slot estimator: B1-B0 per slot (win/tie/loss =
+  1/0.5/0), averaged within each family pair and then across pairs, with L and U = mean -/+ c x between-pair SE for a
+  prequalified c >= 2.4. A missing arm keeps its feasible range [0, 1]: L uses pessimistic pair means and U optimistic
+  ones. Decisions (L > 0, L > 0.05, U < 0.05, U < 0.08) are exact rational comparisons. A fixed-panel fallback uses a
+  two-sided Hoeffding interval over independent slots.
+- **Qualification** (`campaign_power.py`). Simulated ledgers with the actual slot layout (home roster x seat), family
+  effect spread and skew, tie/discordance and matchup parameters estimated from exposed paired screens, and random or
+  arm-dependent censoring. Calibration draws pick the cutoff for every pair count; independent validation draws check
+  boundary-error and power gates with one-sided 95% Clopper-Pearson Monte Carlo bounds. Its integer decision kernel is
+  cross-checked against the scalar estimator on every setting.
 - **Admission.** The campaign stays on hold until the canonical ledger writer, fresh both-roster family blocks
   (historical families excluded), the native inference qualification and the actual-design power check are frozen and
   qualified. The registered rule instance and its receipts are kept outside Git.
@@ -261,12 +275,20 @@ only and is never certification evidence.
 
 ## Local checks
 
+Run the suite with the Metamon environment's Python, which supplies the Python dependencies (`torch`, `poke_env`):
+
 ```sh
-python3 -B -m unittest discover -s scripts/uu_eval -p 'test_*.py' -v
+tmp/metamon-port/.venv/bin/python -B -m unittest discover -s scripts/uu_eval -p 'test_*.py' -v
 ```
 
 The design tests use the small synthetic team pool in `scripts/uu_eval/fixtures/team-pool/`; a real run reads the
-device-local pool. Tests that need `torch` or the private campaign rule skip with a stated reason when it is absent.
+device-local pool. Under another Python the suite still runs, but these tests skip with a stated reason:
+
+- without `torch`: the tensor-identity tests in `test_campaign.py` and the displayed-pick install test in
+  `test_attempt.py`;
+- without node, `node_modules/pokemon-showdown`, the assembled Metamon fork (`SHWDN2OP_MLX_SOURCE`, default
+  `tmp/metamon-port/fork`) or `poke_env`: `test_preview_gate.py`;
+- without the private campaign rule, registration or history files: the tests that read them.
 
 ```sh
 node node_modules/typescript/bin/tsc --noEmit --strict --target ES2023 --module NodeNext --moduleResolution NodeNext --skipLibCheck scripts/uu_eval/match.ts scripts/uu_selfplay/candidate_seat.ts scripts/uu_eval/verify_rerank.ts

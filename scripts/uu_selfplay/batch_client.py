@@ -3,7 +3,42 @@ import argparse
 import json
 import socket
 import sys
+from socket import SHUT_WR
 from urllib.parse import urlsplit
+
+FRAME = 262144  # largest frame either way, newline excluded
+
+
+def read_frame(reader, what):
+    """One newline-terminated frame from a buffered reader; a closed or oversize stream raises."""
+    line = reader.readline(FRAME + 1)
+    if not line.endswith(b"\n"):
+        raise RuntimeError(f"Shared worker closed or oversize {what}")
+    return line
+
+
+def relay(sock, hello, frames, out):
+    """Handshake, then one complete request and one buffered reply per input frame."""
+    with sock.makefile("rb") as reader:  # buffered: one recv per chunk, not per byte
+        sock.sendall((json.dumps(hello) + "\n").encode())
+        ready = json.loads(read_frame(reader, "handshake"))
+        if ready != {"ready": True}:
+            raise RuntimeError(ready)
+        for line in frames:
+            if len(line) > FRAME:
+                raise ValueError("Oversize worker frame")
+            sock.sendall(line)  # a short send never truncates a frame
+            out.write(read_frame(reader, "reply"))
+            out.flush()
+        # Every reply is in. Half-close and read to the worker's EOF before closing, so the worker sees an orderly end of
+        # stream: closing a socket that still holds unread bytes sends a reset, which the worker would read as a failed
+        # session (Windows loopback, WinError 64). A failure here no longer affects the finished game.
+        try:
+            sock.shutdown(SHUT_WR)
+            while reader.read(FRAME):
+                pass
+        except OSError:
+            pass
 
 
 def main():
@@ -22,20 +57,7 @@ def main():
         raise ValueError('Authenticated loopback worker endpoint required')
     with socket.socket(socket.AF_INET if endpoint else socket.AF_UNIX,socket.SOCK_STREAM) as sock:
         sock.connect((endpoint.hostname,endpoint.port) if endpoint else a.socket)
-        stream = sock.makefile("rwb",buffering=0)
-        stream.write((json.dumps(vars(a))+"\n").encode())
-        ready = json.loads(stream.readline())
-        if ready != {"ready":True}:
-            raise RuntimeError(ready)
-        for line in sys.stdin.buffer:
-            if len(line)>262144:
-                raise ValueError("Oversize worker frame")
-            stream.write(line)
-            reply = stream.readline(262145)
-            if not reply.endswith(b"\n"):
-                raise RuntimeError("Shared worker closed or oversize reply")
-            sys.stdout.buffer.write(reply)
-            sys.stdout.buffer.flush()
+        relay(sock, vars(a), sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":

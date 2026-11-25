@@ -1,4 +1,6 @@
-"""Selected native sampler/protocol versus the pinned worker, without NN weights."""
+"""Selected native sampler/protocol versus the pinned worker, without NN weights.
+
+Builders run it as a script with the fixture path as its argument; the test gate (run_tests.py --fixture) imports it."""
 import asyncio,contextlib,copy,json,logging,sys,unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +16,13 @@ from metamon.env.wrappers import PokeEnvWrapper
 from metamon.env.metamon_player import MetamonPlayer
 from native_legal import install_sampling,install_protocol,TRAPPED,trapped_reissue
 
-worker=worker_module();fixture=json.loads(Path(sys.argv[1]).read_bytes());sys.argv=sys.argv[:1]
+FIXTURE_ARG=sys.argv[1] if __name__=='__main__' else None   # builders: the fixture path is the script's argument
+if __name__=='__main__':sys.argv=sys.argv[:1]
+worker=fixture=None
+def setUpModule():
+ global worker,fixture
+ if FIXTURE_ARG is None:import gate_inputs;gate_inputs.require(data=True,fixture=True)
+ worker=worker_module();fixture=json.loads(Path(FIXTURE_ARG or gate_inputs.FIXTURE).read_bytes())
 def prefix(need_invalid=False):
  d=worker.SocketlessBattle();model=Kakuna()
  for row in fixture['rows']:

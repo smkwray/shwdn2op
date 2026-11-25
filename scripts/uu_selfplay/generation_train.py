@@ -21,6 +21,43 @@ import numpy as np
 import torch
 from metamon.rl.metamon_to_amago import MetamonAMAGOExperiment
 
+# The rl2 reward the live advisor feeds every served policy (scripts/metamon-worker.py propose:
+# self.model.reward_function of the live tree's Kakuna). A generation model trains on the same input;
+# test_reward_parity binds this name to the worker's own computation.
+SERVED_REWARD = "AggressiveShapedReward"
+
+
+def check_reward(declared,trainer):
+    """The frozen identity names the reward; the native trainer receives exactly that one."""
+    reward = declared.get("rewardFunction")
+    if not isinstance(reward,str) or not reward:raise ValueError("Frozen identity must name the training reward function")
+    if declared.get("purpose")=="generation" and reward!=SERVED_REWARD:
+        raise ValueError(f"Generation training must use the served reward {SERVED_REWARD}, not {reward}")
+    if trainer.count("--reward_function")!=1 or trainer[trainer.index("--reward_function")+1]!=reward:
+        raise ValueError("Trainer reward function differs from the frozen identity")
+    return reward
+
+
+def check_legal_mask(declared):
+    """A data-bound generation identity trains only on request-legal masks; older identities keep the native mask.
+
+    Checked from the identity alone, before any data is loaded or any update is made."""
+    from generation_data import LEGAL_MASK
+    mask = declared.get("legalMask")
+    if mask is not None and mask!=LEGAL_MASK:raise ValueError(f"Unknown legal mask {mask!r}")
+    if "dataBinding" in declared and mask!=LEGAL_MASK:
+        raise ValueError(f"A data-bound identity must declare legalMask {LEGAL_MASK!r}")
+    return mask
+
+
+def bind_reward(experiment,reward):
+    """Every native dataset the trainer samples from computes exactly the declared reward."""
+    from generation_monitor import native_datasets
+    found = native_datasets(experiment)
+    names = sorted({type(d.parsed_replay_dset.reward_function).__name__ for d in found})
+    if names!=[reward]:raise ValueError(f"Live loader reward {names} differs from the frozen identity {reward}")
+    return {"rewardFunction":reward,"datasets":len(found)}
+
 
 def bounded_nstep_return(r,d,q,gamma,mask,n):
     # Native nstep_return pads shifted tensors to i, which exceeds the sequence
@@ -124,12 +161,17 @@ def main():
     p.add_argument("--actor-warmup-updates",type=int,default=0)
     p.add_argument("--soft-policy",type=Path)
     p.add_argument("--data-manifest",type=Path)
+    p.add_argument("--monitor-config",type=Path)
+    p.add_argument("--monitor-out",type=Path)
+    p.add_argument("--data-binding",type=Path)
     a,trainer = p.parse_known_args()
     if a.critic_warmup_updates<0:raise ValueError("Nonnegative critic warmup required")
     if a.actor_warmup_updates<0:raise ValueError('Nonnegative actor warmup required')
     if trainer[:1]==["--"]:trainer = trainer[1:]
     identity = hashlib.sha256(a.identity.read_bytes()).hexdigest()
     declared = json.loads(a.identity.read_text())
+    reward = check_reward(declared,trainer)
+    legal_mask = check_legal_mask(declared)
     if declared.get('deterministic', False) != a.deterministic:
         raise ValueError('Determinism differs from frozen identity')
     if a.deterministic:
@@ -140,6 +182,17 @@ def main():
         torch.backends.cudnn.deterministic = True
     if declared.get('actorWarmupUpdates',0)!=a.actor_warmup_updates:
         raise ValueError('Actor warmup differs from frozen identity')
+    monitor_config = None
+    if a.actor_warmup_updates or "monitor" in declared or a.monitor_config or a.monitor_out:
+        # The staged primary recipe must state its monitor binding: a config SHA, or explicit null.
+        if "monitor" not in declared:raise ValueError("Frozen identity must bind the production monitor or null")
+        if declared["monitor"] is None:
+            if a.monitor_config or a.monitor_out:raise ValueError("Identity disables the monitor; remove monitor options")
+        else:
+            from generation_monitor import load_config
+            if a.monitor_config is None or a.monitor_out is None:raise ValueError("Bound monitor requires --monitor-config and --monitor-out")
+            monitor_config = load_config(a.monitor_config)
+            if monitor_config[1]!=declared["monitor"].get("configSha256"):raise ValueError("Monitor config differs from frozen identity")
     if a.data_manifest:
         from filter_families import install_manifest_allowlist
         membership = install_manifest_allowlist(a.data_manifest,declared["dataProof"]["verifiedPOVs"])
@@ -148,6 +201,15 @@ def main():
         if membership["resolvedFiles"] != declared["dataProof"]["verifiedPOVs"]:
             raise ValueError("Resolved loader membership disagrees with preflight")
         print(json.dumps({"event":"manifest_loader_allowlist",**membership}),flush=True)
+    binding = None
+    if declared.get("dataBinding") is not None:
+        # The family cap and family-independence receipt binds the loader set, the dataset YAML and the live sampler.
+        from generation_data import bind_loader,load_receipt
+        if a.data_binding is None or a.data_manifest is None or a.soft_policy:
+            raise ValueError("Bound data requires --data-binding and --data-manifest, and no soft sampler")
+        binding = load_receipt(a.data_binding,declared["dataBinding"]["receiptSha256"])
+        bind_loader(binding,membership,trainer)
+    elif a.data_binding is not None:raise ValueError("Identity does not bind the data receipt; remove --data-binding")
     soft = None
     if a.soft_policy:
         from soft_policy import install_sampler,training_plan
@@ -175,6 +237,10 @@ def main():
             finally:utils.get_constant_schedule_with_warmup=native_schedule
         else:start(e)
         e.verbose = False;e.always_save_latest = False
+        print(json.dumps({"event":"reward_bound",**bind_reward(e,reward)}),flush=True)
+        if binding is not None:
+            from generation_data import install_live_check
+            print(json.dumps({"event":"live_sampler_bound",**install_live_check(e,binding,a.data_manifest)}),flush=True)
         if soft:
             from soft_policy import install_actor
             install_actor(e.policy,soft["anchorWeight"])
@@ -189,6 +255,15 @@ def main():
             return save_state(*args,**kwargs)
         e.accelerator.save_state = save
         e.accelerator.register_for_checkpointing(RunState(e,identity))
+        if monitor_config is not None:
+            nonlocal monitor
+            from generation_monitor import ProductionMonitor
+            monitor = ProductionMonitor(e,*monitor_config,a.monitor_out,a.critic_warmup_updates)
+        if legal_mask is not None:
+            # After the monitor: its fixed populations were loaded at install with the native mask (unchanged);
+            # every training draw from here on, in this process or a DataLoader worker, masks with the sidecars.
+            from generation_data import bind_legal_masks
+            print(json.dumps({"event":"legal_mask_bound",**bind_legal_masks(e)}),flush=True)
         print(json.dumps({"event":"training_runtime","nStep":e.policy.n_step,"precision":e.mixed_precision,
             "deterministic":a.deterministic,
             "criticWarmupUpdates":a.critic_warmup_updates,"actorWarmupUpdates":a.actor_warmup_updates,"identity":identity}),flush=True)
@@ -198,10 +273,12 @@ def main():
             print(json.dumps({"event":"resumed","nextEpoch":e.epoch,"updates":e.grad_update_counter}),flush=True)
         else:load(e,path,is_accelerate_state)
     previous = None
+    monitor = None
     def update(e,batch,log_step):
         nonlocal previous
         warming = set_critic_warmup(e,a.critic_warmup_updates)
         rates={g['generationRole']:g['lr'] for g in e.optimizer.param_groups} if a.actor_warmup_updates else {}
+        if monitor is not None:monitor.begin_step()
         result = step(e,batch,log_step)
         gradients = [torch.isfinite(p.grad).all() for p in e.policy.parameters() if p.grad is not None]
         if not gradients or not bool(torch.stack(gradients).all()):raise FloatingPointError("Nonfinite or absent gradients")
@@ -218,6 +295,7 @@ def main():
                 row[key] = scalar
         previous = now
         with a.out.open("a") as stream:stream.write(json.dumps(row)+"\n")
+        if monitor is not None:monitor.end_step(batch,log_step,rates,warming)
         return result
     MetamonAMAGOExperiment.__post_init__ = init
     MetamonAMAGOExperiment.init_optimizer = optimizer
@@ -227,6 +305,9 @@ def main():
     MetamonAMAGOExperiment.save_checkpoint = lambda e:save_training_checkpoint(e,save_checkpoint,identity)
     sys.argv = ["metamon.rl.finetune",*trainer]
     runpy.run_module("metamon.rl.finetune",run_name="__main__")
+    if monitor_config is not None:
+        if monitor is None:raise RuntimeError("Bound production monitor was never installed")
+        print(json.dumps({"event":"monitor_complete",**monitor.finish()}),flush=True)
 
 
 if __name__=="__main__":main()

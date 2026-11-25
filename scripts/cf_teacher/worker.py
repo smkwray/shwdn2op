@@ -1,8 +1,12 @@
 """Offline teacher seat. Existing e34 decoder/policy; reusable weights, detached branch state.
 
-No socket or server. This separate entry point changes no production worker.
+No socket or server. This separate entry point changes no production worker. `--cpu-source` selects the
+CPU reference policy that production CPU collection uses (TorchBackend torch-cpu + the shared batcher's
+client policy, one thread); its sampling generator is part of every snapshot. `propose` with
+`features` also returns the actor's final 500-wide features and the 13 masked logits of the forward.
 """
 import argparse
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -15,6 +19,36 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 FIELDS = ('hidden', 'previous_state', 'previous_action', 'step', 'pending')
+FEATURE_WIDTH, ACTIONS = 500, 13
+
+
+def cpu_batcher(base, checkpoint, source):
+    """The production CPU collector's policy path, plus a hook on the actor's output layer input."""
+    from types import SimpleNamespace
+    sys.path[:0] = [str(ROOT / 'scripts/uu_selfplay'), str(ROOT / 'scripts/metamon_port')]
+    from torch_backend import TorchBackend
+    from batched_inference import Batcher, client_policy
+    import torch
+    backend = TorchBackend('torch-cpu', checkpoint, source, 0)
+    torch.set_num_threads(1)
+    ns = SimpleNamespace(model=backend.model, policy=backend.policy,
+                         experiment=SimpleNamespace(DEVICE=backend.device, caster=contextlib.nullcontext, compiledFlex=False))
+    original = backend.policy.actor.forward
+    def capture(*args, **kwargs):
+        ns.last_dist = original(*args, **kwargs)
+        return ns.last_dist
+    backend.policy.actor.forward = capture
+    out = backend.policy.actor.out
+    base.require(tuple(out.weight.shape) == (out.weight.shape[0], FEATURE_WIDTH) and out.weight.shape[0] % ACTIONS == 0, 'actor_shape')
+    batcher = Batcher(ns, 1)
+    out.register_forward_hook(lambda _m, inputs, _o: setattr(batcher, 'features', inputs[0].detach()))
+    return batcher
+
+
+def cpu_policy(base, batcher):
+    """One seat's client policy (own recurrence, observation space and generator) over shared weights."""
+    from batched_inference import client_policy
+    return client_policy(base, batcher, 0)
 
 
 def load_worker():
@@ -25,10 +59,12 @@ def load_worker():
 
 
 class Seat:
-    def __init__(self, base, checkpoint, side):
+    def __init__(self, base, checkpoint, side, batcher=None):
         self.base, self.side = base, side
         self.checkpoint = checkpoint
-        self.policy = None
+        self.policy, self.batcher = None, batcher
+        if batcher is not None:
+            self.policy = cpu_policy(base, batcher)
         self.decoder = base.SocketlessBattle()
         self.sequence = 0
         self.saved = None
@@ -44,6 +80,8 @@ class Seat:
         np.random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
+        if self.batcher is not None:
+            self.policy.generator.manual_seed(seed)
 
     def new_game(self, game, seed):
         import numpy as np
@@ -57,7 +95,8 @@ class Seat:
         if self.policy is not None:
             p = self.policy
             p.model.observation_space.reset()
-            p.hidden = p.policy.traj_encoder.init_hidden_state(1, p.experiment.DEVICE)
+            encoder = (p.policy if self.batcher is None else self.batcher.base.policy).traj_encoder
+            p.hidden = encoder.init_hidden_state(1, p.experiment.DEVICE)
             p.previous_state = p.pending = None
             p.previous_action = np.zeros((1, p.wrapper.action_size), dtype=p.wrapper.action_dtype)
             p.step = 0
@@ -70,7 +109,7 @@ class Seat:
         self.decoder.observe(data, {'roomId': self.room, 'side': self.side, 'format': 'gen9uu',
                                     'sequence': self.sequence, 'identity': None}, rejected_switch=rejected_switch)
 
-    def propose(self):
+    def propose(self, features=False):
         from poke_env.player import Player
         from scripts.metamon_port.action_probs import choice_token, legal_distribution
         d = self.decoder
@@ -85,7 +124,17 @@ class Seat:
         if rechoose:
             d.rechoice = 0
         probs = p.last_dist.probs[0, -1, -1].float().cpu().tolist()
-        return {'choice': choice_token(choice), 'probabilities': legal_distribution(probs, p.pending[1])}
+        out = {'choice': choice_token(choice), 'probabilities': legal_distribution(probs, p.pending[1])}
+        if features:
+            import math
+            self.base.require(self.batcher is not None and not rechoose, 'features')
+            h = self.batcher.features[0, -1].float().cpu()
+            z = self.batcher.logits[0, -1, -1].float().cpu().tolist()
+            self.base.require(h.shape == (FEATURE_WIDTH,) and len(z) == ACTIONS, 'feature_shape')
+            out['features'] = h.tolist()
+            out['logits'] = [x if math.isfinite(x) else None for x in z]
+            out['indices'] = {choice_token(c): i for c, i in p.pending[1]}
+        return out
 
     def commit(self, token):
         self.events.append(('commit', token))
@@ -110,6 +159,7 @@ class Seat:
             'observation': self.policy.model.observation_space,
             'python_rng': random.getstate(), 'numpy_rng': np.random.get_state(),
             'torch_rng': torch.get_rng_state(), 'cuda_rng': torch.cuda.get_rng_state_all(),
+            'generator': None if self.batcher is None else self.policy.generator.get_state(),
         })
 
     def restore(self, seed=None):
@@ -125,6 +175,8 @@ class Seat:
         np.random.set_state(s['numpy_rng'])
         torch.set_rng_state(s['torch_rng'])
         torch.cuda.set_rng_state_all(s['cuda_rng'])
+        if s['generator'] is not None:
+            self.policy.generator.set_state(s['generator'])
         if seed is not None:
             self.seed(seed)
 
@@ -159,10 +211,13 @@ class Seat:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint', type=Path, required=True)
-    p.add_argument('--side', choices=('p1', 'p2'), required=True)
+    p.add_argument('--side', choices=('p1', 'p2', 'both'), required=True,
+                   help="'both' (CPU only) serves both seats over one copy of the weights; every RPC then names its side")
+    p.add_argument('--cpu-source', type=Path, help='pinned fork source; selects the CPU reference policy')
     a = p.parse_args()
     wire = sys.stdout
     sys.stdout = sys.stderr
+    sys.path.insert(0, str(ROOT))  # scripts.metamon_port.* resolves inside this (frozen) tree
     base = load_worker()
     # Same bounded full-duplex lifecycle and owned process-group cancellation as production.
     transport = base.RpcInput()
@@ -173,7 +228,9 @@ def main():
         if event in ('socket.connect', 'socket.getaddrinfo'):
             raise RuntimeError('Network forbidden in offline teacher')
     sys.addaudithook(no_network)
-    seat = Seat(base, a.checkpoint, a.side)
+    batcher = None if a.cpu_source is None else cpu_batcher(base, a.checkpoint, a.cpu_source)
+    base.require(a.side != 'both' or batcher is not None, 'both_requires_cpu')
+    seats = {s: Seat(base, a.checkpoint, s, batcher) for s in (('p1', 'p2') if a.side == 'both' else (a.side,))}
     serial = 0
     while True:
         raw = transport.readline()
@@ -184,6 +241,7 @@ def main():
             base.require(len(raw) <= base.MAX_FRAME and m['id'] == serial + 1)
             serial = m['id']
             op = m['op']
+            seat = seats[m['side']] if a.side == 'both' else seats[a.side]
             if op == 'hello':
                 payload = {'torch': torch.__version__, 'checkpointSha256': base.CHECKPOINT_SHA256,
                            'baseWorkerSha256': hashlib.sha256((ROOT / 'scripts/metamon-worker.py').read_bytes()).hexdigest(),
@@ -193,7 +251,7 @@ def main():
             elif op == 'observe':
                 seat.observe(m['data'], m.get('rejectedSwitch', False)); payload = {}
             elif op == 'propose':
-                payload = seat.propose()
+                payload = seat.propose(m.get('features', False))
             elif op == 'commit':
                 seat.commit(m['choice']); payload = {}
             elif op == 'rebuild':

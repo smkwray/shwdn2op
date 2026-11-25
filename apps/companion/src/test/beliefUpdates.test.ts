@@ -98,6 +98,38 @@ test("an entry that Stealth Rock did not affect proves Heavy-Duty Boots for ever
   assert.equal(clefable.item, null); assert.equal(clefable.itemProof, undefined);
 });
 
+// Matters: Court Change moves hazards to the other side. Hazard advice and the Boots proof must follow them: rocks moved onto
+// the opponent make an unharmed entry prove Boots, and rocks moved off its side must not turn a normal entry into a proof.
+const COURT_P1 = `Weavile @ Focus Sash\nAbility: Pressure\nEVs: 252 Atk / 4 SpD / 252 Spe\nJolly Nature\n- Stealth Rock\n- Court Change\n- Swords Dance`;
+const courtP2 = (item: string) => `Skarmory @ Leftovers\nAbility: Sturdy\n- Stealth Rock\n- Court Change\n- Roost\n\nThundurus-Therian @ ${item}\nAbility: Volt Absorb\n- Thunderbolt`;
+test("Court Change moves hazards, their entry evidence and the Boots proof to the other side", async () => {
+  // Skarmory sets rocks on us (T1), we Court Change them onto its side (T2), Thundurus-Therian enters unharmed (T3).
+  const onto = await simulate(COURT_P1, courtP2("Heavy-Duty Boots"), [["team 1", "team 12"], ["move 3", "move 1"], ["move 2", "move 3"], ["move 3", "switch 2"]]);
+  assert.ok(onto.join("\n").includes("|-swapsideconditions"), "fixture: the simulator swapped");
+  const proved = (await decisions(onto)).at(-1)!.snapshot;
+  assert.deepEqual(proved.field.yourSideConditions, []);
+  assert.deepEqual(proved.field.opponentSideConditions, ["Stealth Rock"]);
+  assert.equal(proved.opponentSide.active!.species, "Thundurus-Therian");
+  assert.equal(proved.opponentSide.active!.item, "Heavy-Duty Boots");
+  assert.equal(proved.opponentSide.active!.itemProof?.hazard, "Stealth Rock");
+  // The proof cites where the rocks came from: Skarmory's Stealth Rock on our side and the swap that moved them.
+  const cited = proved.canonicalEvidence!.facts.filter((fact) => proved.opponentSide.active!.itemProof!.factIds.includes(fact.id));
+  assert.deepEqual(cited.filter((fact) => /side/.test(fact.kind)).map((fact) => [fact.kind, ...fact.args]),
+    [["-sidestart", "p1: Alpha", "move: Stealth Rock"], ["-swapsideconditions"]]);
+  assert.deepEqual((await checkBattleBeliefs(onto, "battle-gen9customgame-1")).violations, []);
+
+  // We set rocks on Skarmory (T1), it Court Changes them onto us (T2), Thundurus-Therian enters unharmed (T3): no hazard, no proof.
+  const off = await simulate(COURT_P1, courtP2("Leftovers"), [["team 1", "team 12"], ["move 1", "move 3"], ["move 3", "move 2"], ["move 3", "switch 2"]]);
+  assert.ok(off.join("\n").includes("|-swapsideconditions"), "fixture: the simulator swapped");
+  const unproved = (await decisions(off)).at(-1)!.snapshot;
+  assert.deepEqual(unproved.field.yourSideConditions, ["Stealth Rock"]);
+  assert.deepEqual(unproved.field.opponentSideConditions, []);
+  assert.equal(unproved.opponentSide.active!.species, "Thundurus-Therian");
+  assert.equal(unproved.opponentSide.active!.item, null);
+  assert.equal(unproved.opponentSide.active!.itemProof, undefined);
+  assert.deepEqual((await checkBattleBeliefs(off, "battle-gen9customgame-1")).violations, []);
+});
+
 // Matters: after a double KO Showdown prints both replacements before either side's hazards apply. Ending an entry at the
 // other side's switch read the second Pokémon's Stealth Rock damage as "no damage", which now would prove Boots falsely.
 test("a double replacement keeps each entry open until its own hazard damage", async () => {

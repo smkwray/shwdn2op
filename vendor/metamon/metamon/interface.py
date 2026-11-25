@@ -939,8 +939,7 @@ class AggressiveShapedReward(RewardFunction):
     Gamble and try to win! Also removes shaping for status conditions.
     """
 
-    @staticmethod
-    def hp_change(last_state: UniversalState, state: UniversalState) -> float:
+    def __call__(self, last_state: UniversalState, state: UniversalState) -> float:
         active_now = state.player_active_pokemon
         active_prev = None
         for pokemon in [
@@ -957,9 +956,6 @@ class AggressiveShapedReward(RewardFunction):
             damage_done = opp_prev.hp_pct - opp_now.hp_pct
         else:
             damage_done = 0.0
-        return damage_done + hp_gain
-
-    def __call__(self, last_state: UniversalState, state: UniversalState) -> float:
         lost_pokemon = float(
             len(last_state.available_switches) > len(state.available_switches)
         )
@@ -968,7 +964,7 @@ class AggressiveShapedReward(RewardFunction):
         )
         victory = float(state.battle_won)
         reward = (
-            self.hp_change(last_state, state)
+            1.0 * (damage_done + hp_gain)
             + 2.0 * (removed_pokemon - lost_pokemon)
             + 200.0 * victory
         )
@@ -999,23 +995,6 @@ def replay_outcome(data):
             or data["terminal_score"] != score):
         raise ValueError("Native replay requires a consistent completed outcome")
     return label, score
-
-
-@register_reward_function()
-class RosterShapedReward(AggressiveShapedReward):
-    """Prospective outcome recipe: persistent material changes and half-credit draws."""
-
-    def __call__(self, last_state: UniversalState, state: UniversalState) -> float:
-        counts = (last_state.player_remaining, state.player_remaining,
-                  last_state.opponents_remaining, state.opponents_remaining)
-        if any(type(n) is not int or not 0 <= n <= 6 for n in counts):
-            raise ValueError("Roster reward requires explicit persistent roster counts")
-        if last_state.battle_complete is not False:
-            raise ValueError("Roster reward requires an explicit non-repeated terminal boundary")
-        _, terminal = state_outcome(vars(state))
-        score = terminal if state.battle_complete else 0.0
-        material = (counts[2] - counts[3]) - (counts[0] - counts[1])
-        return self.hp_change(last_state, state) + 2.0 * material + 200.0 * score
 
 
 @register_reward_function()

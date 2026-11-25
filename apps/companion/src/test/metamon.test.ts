@@ -1352,7 +1352,7 @@ mode={'load':'ok','predict':'ok','drop':False}
 class Mon:
  def __init__(self,sp):self.species=norm(sp);self.base_species=norm(sp.split('-')[0])
 class Battle:
- def __init__(self,*a):self.team={};self.teampreview_opponent_team=[]
+ def __init__(self,*a):self.team={};self.teampreview_opponent_team=[];self.gen=9
  def parse_message(self,parts):
   if len(parts)>3 and parts[1]=='poke' and parts[2]=='p2':self.teampreview_opponent_team.append(Mon(parts[3].split(',')[0]))
  def parse_request(self,r):
@@ -1384,6 +1384,8 @@ sys.modules['metamon.backend.replay_parser.str_parsing']=types.SimpleNamespace(p
 sys.modules['metamon.interface']=types.SimpleNamespace(UniversalPokemon=types.SimpleNamespace(
  from_Pokemon=lambda p:types.SimpleNamespace(name=p.species,moves=[types.SimpleNamespace(name='knockoff')],ability='a',item='i')))
 sys.modules['metamon.env.metamon_battle']=types.SimpleNamespace(MetamonBackendBattle=Battle)
+sys.modules['poke_env']=types.ModuleType('poke_env')
+sys.modules['poke_env.data']=types.SimpleNamespace(GenData=types.SimpleNamespace(from_gen=lambda gen:types.SimpleNamespace(pokedex={})))
 sys.modules['poke_env.player']=types.SimpleNamespace(Player=types.SimpleNamespace(
  random_teampreview=lambda self,battle:'/team '+''.join(map(str,random.sample(range(1,7),6)))))
 ours=['Scizor','Donphan','Arcanine-Hisui','Slowking','Thundurus','Ogerpon']

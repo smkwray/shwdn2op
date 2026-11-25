@@ -20,8 +20,8 @@ The already running companion was deliberately left untouched. An independent
 manual instance can use a free `COMPANION_PORT`; the extension must point to that
 instance's port. Live parity tests use in-process HTTP injection without a port.
 
-The wrapper hash checks and imports production worker
-`917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9`.
+The wrapper hash checks and imports the production worker pinned in
+`scripts/uu_selfplay/source-pins.json` (`worker.sha256`).
 Its checkpoint hash, size, filename, Metamon fork tree pin, poke-env/amago VCS commits,
 protocol loop, decoder, legality, redraw, trapped retry and commit methods are
 preserved. Construction installs the pinned observation configuration and an

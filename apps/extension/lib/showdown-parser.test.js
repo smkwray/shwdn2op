@@ -357,6 +357,65 @@ test("protocol side conditions survive supplemental contradiction and clear on p
   assert.deepEqual(snapshot?.field?.yourSideConditions, []);
 });
 
+// Court Change moves every hazard, screen and Tailwind to the other side with its layers. Advice that leaves them where they
+// were tells each player to fear (or remove, or re-set) hazards that are now on the other side.
+test("Court Change swaps side conditions and their layers in both directions; supplemental state cannot undo it", () => {
+  const roomId = "battle-gen9uu-court-change";
+  const rooms = new Map();
+  const update = (lines) => { applyRawFrameToRoomMap(rooms, `>${roomId}\n${lines.join("\n")}`); return rooms.get(roomId); };
+  update([
+    "|init|battle", "|player|p1|You", "|player|p2|Them", "|tier|[Gen 9] UU",
+    "|switch|p1a: Cinderace|Cinderace, L100|100/100", "|switch|p2a: Forretress|Forretress, L100|100/100",
+    "|-sidestart|p1: You|Spikes", "|-sidestart|p1: You|Spikes", "|-sidestart|p1: You|Spikes",
+    "|-sidestart|p1: You|move: Toxic Spikes", "|-sidestart|p1: You|Reflect",
+    "|-sidestart|p2: Them|move: Stealth Rock", "|-sidestart|p2: Them|move: Toxic Spikes", "|-sidestart|p2: Them|move: Toxic Spikes",
+    "|-sidestart|p2: Them|move: Tailwind"
+  ]);
+  let room = update(["|move|p1a: Cinderace|Court Change|p1a: Cinderace", "|-swapsideconditions", "|-activate|p1a: Cinderace|move: Court Change"]);
+  assert.deepEqual(room.sideConditions.p1, ["Stealth Rock", "Toxic Spikes", "Toxic Spikes", "Tailwind"]);
+  assert.deepEqual(room.sideConditions.p2, ["Spikes", "Spikes", "Spikes", "Toxic Spikes", "Reflect"]);
+  // A later layer stacks on the swapped count, and a removal ends every layer on that side only.
+  room = update(["|-sidestart|p2: Them|Spikes", "|-sideend|p1: You|move: Toxic Spikes|[of] p1a: Cinderace"]);
+  assert.deepEqual(room.sideConditions.p1, ["Stealth Rock", "Tailwind"]);
+  assert.deepEqual(room.sideConditions.p2, ["Spikes", "Spikes", "Spikes", "Toxic Spikes", "Reflect", "Spikes"]);
+  room = update(["|move|p2a: Forretress|Court Change|p2a: Forretress", "|-swapsideconditions", "|-activate|p2a: Forretress|move: Court Change"]);
+  assert.deepEqual(room.sideConditions.p1, ["Spikes", "Spikes", "Spikes", "Toxic Spikes", "Reflect", "Spikes"]);
+  assert.deepEqual(room.sideConditions.p2, ["Stealth Rock", "Tailwind"]);
+
+  // The swap is protocol-owned on both sides: a stale page snapshot from before it does not restore the old sides.
+  room = update([`|request|${JSON.stringify({ side: { id: "p2", name: "Them", pokemon: [{ ident: "p2: Forretress", details: "Forretress, L100", condition: "100/100", active: true }] } })}`]);
+  room = update([`|sso-state|${JSON.stringify({ playerSide: "p2", pokemon: [], field: { weather: null, terrain: null, pseudoWeather: [],
+    yourSideConditions: ["Spikes", "Spikes", "Spikes", "Toxic Spikes", "Reflect"], opponentSideConditions: ["Stealth Rock", "Tailwind"] } })}`]);
+  const snapshot = roomToSnapshot(room);
+  assert.deepEqual(snapshot.field.yourSideConditions, ["Stealth Rock", "Tailwind"]);
+  assert.deepEqual(snapshot.field.opponentSideConditions, ["Spikes", "Spikes", "Spikes", "Toxic Spikes", "Reflect", "Spikes"]);
+});
+
+// A capture that joined mid-battle knows the hazards only from the page. After the protocol swap, a page snapshot taken before
+// it must not put them back on the old side.
+test("a protocol Court Change owns both sides even when the hazards were known only from the page", () => {
+  const roomId = "battle-gen9uu-court-page";
+  const rooms = new Map();
+  const update = (lines) => { applyRawFrameToRoomMap(rooms, `>${roomId}\n${lines.join("\n")}`); return rooms.get(roomId); };
+  const stale = `|sso-state|${JSON.stringify({ playerSide: "p1", pokemon: [], field: { weather: null, terrain: null, pseudoWeather: [],
+    yourSideConditions: ["Spikes", "Spikes"], opponentSideConditions: ["Stealth Rock"] } })}`;
+  update([stale]);
+  update(["|-swapsideconditions"]);
+  const room = update([stale]);
+  assert.deepEqual(room.sideConditions.p1, ["Stealth Rock"]);
+  assert.deepEqual(room.sideConditions.p2, ["Spikes", "Spikes"]);
+});
+
+// Only the conditions the simulator lists move; a condition outside that list stays with its side.
+test("Court Change leaves side conditions outside the simulator's swap list in place", () => {
+  const rooms = new Map();
+  applyRawFrameToRoomMap(rooms, [">battle-gen9uu-court-keep", "|-sidestart|p1: You|Quick Guard", "|-sidestart|p1: You|move: Sticky Web",
+    "|-sidestart|p2: Them|Aurora Veil", "|-swapsideconditions"].join("\n"));
+  const room = rooms.get("battle-gen9uu-court-keep");
+  assert.deepEqual(room.sideConditions.p1, ["Quick Guard", "Aurora Veil"]);
+  assert.deepEqual(room.sideConditions.p2, ["Sticky Web"]);
+});
+
 test("explicit clears survive the periodic two-snapshot merge, including empty values", () => {
   const reduce = (lines) => {
     const rooms = new Map();

@@ -696,8 +696,14 @@ test("live Metamon replays recorded private Chrome preview and immediate-forfeit
 // Matters: opt-in launch parsing must not accidentally start an ssh or model process.
 test("live Metamon launch validates seed and producer pin without spawning", async () => {
   const file = path.join(directory, "launch.json");
-  await fs.writeFile(file, JSON.stringify({ command: "never-executed", args: ["--seed", "{seed}"], workerSha256: "a".repeat(64), host: "extra metadata" }));
+  await fs.writeFile(file, JSON.stringify({ command: "never-executed", args: ["--seed", "{seed}"], workerSha256: "a".repeat(64) }));
   assert.deepEqual(await readLiveMetamonLaunch(file), { command: "never-executed", args: ["--seed", "{seed}"], maxWorkers: 1 });
+  // Matters: the loader passes on only command, args and maxWorkers; a key it would drop (an env block, extra metadata)
+  // must be refused, or a launch that looks configured runs without it.
+  for (const extra of [{ env: { SHWDN2OP_MLX_SOURCE: "/elsewhere" } }, { host: "extra metadata" }]) {
+    await fs.writeFile(file, JSON.stringify({ command: "never-executed", args: ["--seed", "{seed}"], workerSha256: "a".repeat(64), ...extra }));
+    await assert.rejects(readLiveMetamonLaunch(file), /nrecognized/);
+  }
   await fs.writeFile(file, JSON.stringify({ command: "never-executed", args: [], workerSha256: "a".repeat(64) }));
   await assert.rejects(readLiveMetamonLaunch(file), /seed/);
 });

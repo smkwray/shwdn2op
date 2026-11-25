@@ -30,14 +30,9 @@ export function withholdEntryDamage(bands: DamageAssumptionBand[], notes: string
     detail: [discardDetail ? undefined : band.detail, ...notes].filter(Boolean).join(" ") }));
 }
 
-/** A hypothetical entry only. Canonical bench HP and stint evidence stay intact.
- * Unknown protection produces a conditional forecast, never a definite KO/order. */
-export function projectSwitchEntry(snapshot: BattleSnapshot, original: PokemonSnapshot, side: "your" | "opponent") {
-  const pokemon: PokemonSnapshot = { ...original, boosts: {}, unburdenActive: false,
-    ...(id(original.ability) === "slowstart" ? { slowStartActive: true } : {}),
-    ...(["protosynthesis", "quarkdrive"].includes(id(original.ability)) ? { paradoxBoostedStat: undefined } : {}) };
-  const conditions = side === "your" ? snapshot.field.yourSideConditions : snapshot.field.opponentSideConditions;
-  const count = (name: string) => conditions.filter((value) => id(value) === name).length;
+/** A Pokémon's typing, held-item state and grounding as it would enter now. `grounded` is as far as known (an unknown
+ * ability or item counts as no Levitate or Air Balloon); `groundingCertain` says whether that is settled. */
+export function entryGrounding(snapshot: BattleSnapshot, original: PokemonSnapshot) {
   const species = Dex.species.get(original.species ?? original.displayName ?? "");
   const types = original.terastallized && original.teraType && original.teraType !== "Stellar" ? [original.teraType]
     : original.types.length ? original.types : species.types;
@@ -46,12 +41,24 @@ export function projectSwitchEntry(snapshot: BattleSnapshot, original: PokemonSn
   const mayHave = (...names: string[]) => !ability && (!possibleAbilities.length || possibleAbilities.some((value) => names.includes(value)));
   const itemsSuppressed = ability === "klutz" || snapshot.field.pseudoWeather.some((value) => /magic room/i.test(value));
   const itemUnknown = original.item === null && !original.removedItem && !itemsSuppressed;
-  const boots = !itemsSuppressed && item === "heavydutyboots";
   const gravity = snapshot.field.pseudoWeather.some((value) => /gravity/i.test(value));
   const ironBall = !itemsSuppressed && item === "ironball";
   const grounded = gravity || ironBall || (!types.includes("Flying") && ability !== "levitate" && (itemsSuppressed || item !== "airballoon"));
   const groundingCertain = gravity || ironBall || types.includes("Flying") || ability === "levitate" || (!itemsSuppressed && item === "airballoon")
     || (!itemUnknown && !mayHave("levitate"));
+  return { types, ability, item, mayHave, itemsSuppressed, itemUnknown, grounded, groundingCertain };
+}
+
+/** A hypothetical entry only. Canonical bench HP and stint evidence stay intact.
+ * Unknown protection produces a conditional forecast, never a definite KO/order. */
+export function projectSwitchEntry(snapshot: BattleSnapshot, original: PokemonSnapshot, side: "your" | "opponent") {
+  const pokemon: PokemonSnapshot = { ...original, boosts: {}, unburdenActive: false,
+    ...(id(original.ability) === "slowstart" ? { slowStartActive: true } : {}),
+    ...(["protosynthesis", "quarkdrive"].includes(id(original.ability)) ? { paradoxBoostedStat: undefined } : {}) };
+  const conditions = side === "your" ? snapshot.field.yourSideConditions : snapshot.field.opponentSideConditions;
+  const count = (name: string) => conditions.filter((value) => id(value) === name).length;
+  const { types, ability, item, mayHave, itemsSuppressed, itemUnknown, grounded, groundingCertain } = entryGrounding(snapshot, original);
+  const boots = !itemsSuppressed && item === "heavydutyboots";
   const notes: string[] = [];
   let hpCertain = true, speedCertain = true, fraction = 0;
   const rock = !boots && ability !== "magicguard" && count("stealthrock") > 0;

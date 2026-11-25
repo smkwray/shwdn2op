@@ -789,7 +789,8 @@ test("a write timer that fires with nothing pending never blocks later history w
   const snap = async (room: string) => (await engine.ingest({ roomId: room, sessionId: room, sequence: 1, observationId: `${room}-1`, source: "protocol",
     data: `>${room}\n|init|battle\n|tier|[Gen 9] UU\n|poke|p2|Donphan\n|start|\n|switch|p2a: Elephant|Donphan|100/100\n|turn|1\n|request|${JSON.stringify(request)}` })).snapshot!;
   const [a, b, c] = [await snap("battle-gen9uu-timer-a"), await snap("battle-gen9uu-timer-b"), await snap("battle-gen9uu-timer-c")];
-  const settle = async () => { for (let i = 0; i < 200 && intelStorePersistence().writing; i++) await new Promise((r) => setImmediate(r)); };
+  // A real file write is in flight: wait for it to finish (bounded by wall clock, not a tick count, so host load cannot end the wait early).
+  const settle = async () => { const end = Date.now() + 10_000; while (intelStorePersistence().writing && Date.now() < end) await new Promise((r) => setImmediate(r)); };
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
     await commitCanonicalSnapshots([a]);

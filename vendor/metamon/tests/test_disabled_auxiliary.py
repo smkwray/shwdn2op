@@ -31,7 +31,7 @@ def policy():
     p._base_tstep_encoder=Step();p._base_traj_encoder=Trajectory();p._base_actor=Actor(2,1)
     p._bc_actor=copy.deepcopy(p._base_actor)
     for m in (p._base_tstep_encoder,p._base_traj_encoder,p._base_actor):m.requires_grad_(False)
-    p.bc_coeff=0.;p.use_is_correction=False;p.pass_obs_keys_to_actor=[];p.pad_val=4.
+    p.bc_coeff=0.;p.use_is_correction=False;p.exact_value_baseline=False;p.pass_obs_keys_to_actor=[];p.pad_val=4.
     p.update_info={};p.edit_actor_mask=lambda batch,loss,mask:mask
     p.fbc_filter_func=SimpleNamespace(seq_enabled=True,_seq_last_weights=None)
     p.fbc_filter_func.set_seq_mask=lambda x:setattr(p.fbc_filter_func,'mask',x)

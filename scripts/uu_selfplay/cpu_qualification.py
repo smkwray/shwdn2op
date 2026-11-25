@@ -92,10 +92,12 @@ def main():
             except psutil.NoSuchProcess:pass
             # A failed launcher can exit between samples. Detached collectors
             # still carry their registered output/script/job namespace.
-            for process in psutil.process_iter(['pid','name']):
+            # No attribute prefetch: psutil reads an exiting process's name via proc_cmdline,
+            # which can raise SystemError inside the iterator itself on macOS.
+            for process in psutil.process_iter():
                 if process.pid in supervisors or not namespaces:continue
-                if not any(name in (process.info['name'] or '').lower() for name in ('python','node')):continue
                 try:
+                    if not any(name in (process.name() or '').lower() for name in ('python','node')):continue
                     args=process.cmdline();paths=args[:4]+[args[i+1] for i,arg in enumerate(args[:-1]) if arg in ('--out','--job','--run')]
                     if any(Path(os.path.abspath(lexical_root/arg)).is_relative_to(p)
                            for p in namespace_aliases for arg in paths):

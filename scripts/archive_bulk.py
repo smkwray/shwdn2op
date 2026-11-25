@@ -38,6 +38,9 @@ def main():
     out = Path(job['out'])
     out.mkdir(parents=True, exist_ok=False)
     report = dict(phase='ARCHIVING', jobSha256=sha(job_path), files=[], deletedBytes=0)
+    # Content already at the destination (given by the job, or verified earlier in this run) is hardlinked,
+    # so byte-identical files cross the network and occupy archive space once.
+    known = dict(job.get('deduplicateObjects', {}))
 
     def save():
         report['updatedUnix'] = time.time()
@@ -65,7 +68,7 @@ def main():
                            '"freeBytes":u.free,"totalBytes":u.total}))')
             if probe['sha256'] not in (None, digest):
                 raise ValueError('Archive destination collision: ' + destination)
-            existing = job.get('deduplicateObjects', {}).get(digest)
+            existing = known.get(digest)
             if probe['sha256'] is None and existing:
                 proof = remote('from pathlib import Path;import hashlib,json,os\n'
                                'source=Path(' + repr(existing) + ');target=Path(' + repr(destination) + ')\n'
@@ -94,6 +97,7 @@ def main():
                     raise ValueError('Archive verification mismatch')
             if sha(path) != digest:
                 raise ValueError('Source changed during archive; source retained')
+            known.setdefault(digest, destination)
             entry = dict(path=row['path'], bytes=row['bytes'], sourceSha256=digest,
                          destination=destination, destinationSha256=digest, deleted=False)
             report['files'].append(entry)

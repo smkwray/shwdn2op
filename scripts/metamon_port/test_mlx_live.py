@@ -108,7 +108,7 @@ class LiveMLXTests(unittest.TestCase):
         reference = read(OUT / "torch-cuda-flex.jsonl")
         errors, legal_errors, latency, total, rss, active, peak, cold, load = [], [], [], [], [], [], [], [], []
         decisions = after_window = waits = commits = 0
-        wire_errors, cuda_errors, wire_decisions, reranked = [], [], 0, 0
+        wire_errors, cuda_errors, wire_decisions, reranked, shown_top = [], [], 0, 0, 0
         for game in DEFAULT_GAMES:
             journal = DEST / f"journal-{game}"
             for stale in journal.glob("*.jsonl"):
@@ -175,14 +175,22 @@ class LiveMLXTests(unittest.TestCase):
                 self.assertLessEqual(wire_errors[-1], 1e-12)
                 self.assertLessEqual(cuda_errors[-1], 1e-5)
                 self.assertGreater(wire[token(record["actionId"])], 0)
-                self.assertEqual(record["actionId"], record["rerank"]["rawActionId"])
+                # The re-ranker (shadow) reads the worker's own temperature-1 sample; the strip shows Metamon's top action
+                # (liveMetamon.ts shownPick: highest probability, ties by action id ascending).
+                self.assertEqual(record["sampledActionId"], record["rerank"]["rawActionId"])
+                if record["basis"] == "top":
+                    raw = record["rerank"]["rawProbabilities"]
+                    self.assertEqual(record["actionId"], min(raw, key=lambda a: (-raw[a], a)))
+                    self.assertEqual(wire[token(record["actionId"])], max(wire.values()))
+                    shown_top += 1
                 self.assertAlmostEqual(sum(wire.values()), 1, delta=1e-9)
-                reranked += record["rerank"]["rerankActionId"] != record["actionId"]
+                reranked += record["rerank"]["rerankActionId"] != record["rerank"]["rawActionId"]
                 wire_decisions += 1
             decisions += len(forwards)
             waits += len(report["waits"])
             commits += len(committed)
         self.assertGreaterEqual(decisions, 169)
+        self.assertGreater(shown_top, 0, "no shown-top decision was checked")
         self.assertGreater(waits, 0)
         save("parity.json", {"passed": True, "games": DEFAULT_GAMES, "decisions": decisions,
             "commits_verified": commits, "terminal_pending_not_committed": 3, "wait_requests": waits,

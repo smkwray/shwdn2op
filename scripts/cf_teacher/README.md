@@ -19,7 +19,7 @@ A run needs a private config with `design`, `registration`, `output`, `teams`, `
 must bind the exact design and config SHA256 before source generation. A retained immutable producer
 must include the worker, assembled fork pin, dependency hashes, public input teams and registration.
 The CUDA worker uses the project's existing qualified runtime; it downloads no model or dependency.
-Launch `node scripts/cf_teacher/pilot.mjs CONFIG` through `guard.py` inside the approved visible job
+Launch `node scripts/cf_teacher/pilot.mjs CONFIG` through `guard.py` inside a visible job
 runner. The guard config provides `argv`, `cwd`, `statusCommand` and `events`.
 
 The fixed pilot has at most 6 source games / 40 turns, 12 states (4 engineering, 8 held aside),

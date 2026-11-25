@@ -39,7 +39,7 @@ Each launch is `ssh HOST <venv python> -u live_worker.py --runtime ... --label {
 --attention-backend flex --seed {seed} --seed-per-side`. Both hosts' OpenSSH shell is pwsh 7, so the
 remote command is one PowerShell line: bare exe paths without spaces or quotes. Switching back is the
 same variable pointing at `config/local/metamon-live-winbox.json` (winbox WSL). When the pinned worker changes, update
-`WORKER_SHA` in `live_worker.py` and `workerSha256` in the launches together; a mismatch fails closed.
+the worker pin in `scripts/uu_selfplay/source-pins.json` and `workerSha256` in the launches together; a mismatch fails closed.
 
 Each session logs non-private lifecycle events (start with torch/device/arch, policy ready, cancel,
 exit) to `RUNTIME\live-logs\`; the companion journal's `start.args` names `live_worker.py`.

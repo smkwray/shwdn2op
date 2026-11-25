@@ -17,7 +17,7 @@ import { OperationStalled, withinDeadline } from "../state/deadline.js";
 // maxWorkers: how many battles may each run their own worker at once (several game tabs at once). It is
 // device configuration: one GPU model process on a remote box, a few MLX workers on a large Mac.
 const launchSchema = z.object({ command: z.string().min(1), args: z.array(z.string()), workerSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  maxWorkers: z.number().int().min(1).max(8).default(1) });
+  maxWorkers: z.number().int().min(1).max(8).default(1) }).strict();  // an unknown key (e.g. env) is refused, never silently dropped
 export type LiveMetamonLaunch = MetamonWorkerOptions & { maxWorkers?: number };
 export async function readLiveMetamonLaunch(file: string): Promise<LiveMetamonLaunch> {
   const bytes = await fs.readFile(file, "utf8");

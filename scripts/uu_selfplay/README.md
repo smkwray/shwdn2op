@@ -68,6 +68,27 @@ own-Illusion fix, which mis-tracked its own disguise); later blocks keep them. T
 the account's next sampled team, not the one played, so nothing keys on it. `block.sh` (Linux) is
 unchanged; run league blocks through `block_portable.py`, which needs `RUN/env.json` (setup_run_portable.py).
 
+Request-legal masks: `legal_sidecar.py batch SOURCES.jsonl --host HOST --out DIR` replays each POV's private request
+stream through the pinned decoder and writes `<POV>.legal` (the request-legal action set of every decision); it refuses
+a POV on any mismatch and exits 1 unless every POV joined. A training identity with `"legalMask": "request-legal-sidecar"`
+makes `generation_train.py` mask actor and critic targets with those sets (the sidecar must sit beside each POV; a
+missing, mismatched or contradicting sidecar stops training). An identity that binds a data receipt (`dataBinding`)
+must declare it, or `generation_train.py` refuses to start; identities without `dataBinding` keep the native mask.
+Monitor populations keep the native mask.
+
+Weight-gate launch: `g3_gate_launch.py PLAN.json LEDGER.jsonl` runs both arms' critic-only warm-ups and
+`weight_gate.py` before either arm trains. If every arm passes, every arm trains at that setting. If any arm fails
+(exit 3) at `selected`, both arms restart from their initializers with the plan's `fallback` commands and are gated
+again; a failure at `fallback` ends in `G3_WEIGHT_CONCENTRATION_HOLD` and nothing trains. A warm-up that does not stop
+at epoch 0, a gate exit other than 0 or 3, or a result file that disagrees with its exit stops the launch before any
+training. Every step is appended to the ledger. Each warm-up runs `warmup_stop.py RUN_DIR <generation_train args>`,
+which exits 75 right after the epoch-0 checkpoint. Training resumes that state into its own `--save_dir` (the trainer
+keeps only its latest two states, so the warm-up folder would lose epoch 0) and continues the warm-up's
+`--monitor-out` journal. Run the launcher as the outermost wrapper: put `gpu_job.py`, `timeout` or `remrun` around the
+launcher, never around one step (a plan step that runs `gpu_job.py` is refused). Before any step it also checks the bound monitor's
+fixed populations: `train` must be training-manifest rows, `reserve` must share no POV or battle with the training
+manifest, and neither may touch the registered holdback.
+
 Human demonstrations: `human_replays.py index|fetch` (public replay search, 1 request/s, HMAC pseudonyms, chat and
 side-ref names removed; `human_replays.py local` adds locally saved games under the same salt, and `privacy --local`
 checks them without the index) -> `python -m metamon.backend.replay_parser --format gen9uu` (needs METAMON_CACHE_DIR with

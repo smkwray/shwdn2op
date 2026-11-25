@@ -52,7 +52,7 @@ class WindowGuard(unittest.TestCase):
                 memory=dict(startGiB=22,startPercent=60,stableSeconds=1,stopGiB=8,stopPercent=35),
                 cutoffUnix=20,ownedNamespaces=[str(scope)])))
             def process(pid,script):
-                return SimpleNamespace(pid=pid,info=dict(pid=pid,name='python'),nice=lambda:20,
+                return SimpleNamespace(pid=pid,name=lambda:'python',nice=lambda:20,
                     parents=lambda:[processes[999]],
                     create_time=lambda:1.,children=lambda recursive:[],cmdline=lambda:['python',script],
                     memory_info=lambda:SimpleNamespace(rss=0),
@@ -61,12 +61,17 @@ class WindowGuard(unittest.TestCase):
             processes={123:process(123,'launcher'),456:process(456,str(scope/'runtime/batch_server.py')),
                        789:process(789,str(root/'unrelated.py')),999:process(999,str(scope/'controller.py'))}
             def exiting():raise SystemError('proc_cmdline returned a result with an exception set')
-            processes[789].cmdline=exiting  # An exiting foreign process must not crash the guard.
+            processes[789].cmdline=processes[789].name=exiting  # An exiting foreign process must not crash the guard.
+            def iterate(attrs=None):
+                # Real psutil prefetches requested attributes inside the iterator for each process.
+                for pid in (456,789,999):
+                    if attrs and pid==789:exiting()
+                    yield processes[pid]
             child=SimpleNamespace(pid=123,returncode=1,poll=lambda:1,wait=lambda **kwargs:1)
             with patch('sys.argv',['guard','--plan',str(plan)]), \
                     patch.object(guard,'memory',lambda:(24,70)),patch.object(guard,'permitted',lambda _:True), \
                     patch.object(guard.psutil,'Process',lambda pid=123:processes[pid]), \
-                    patch.object(guard.psutil,'process_iter',lambda *_:[processes[456],processes[789],processes[999]]), \
+                    patch.object(guard.psutil,'process_iter',iterate), \
                     patch.object(guard.time,'time',lambda:clock[0]), \
                     patch.object(guard.time,'monotonic',lambda:clock[0]), \
                     patch.object(guard.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds)), \

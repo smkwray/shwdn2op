@@ -63,14 +63,17 @@ function possibleAbilities(mon: PokemonSnapshot) {
 }
 
 function sideConditionsAt(facts: Fact[], side: string, end: number) {
-  const conditions: string[] = [];
+  let sides: Record<string, string[]> = { p1: [], p2: [] };
   for (const fact of facts.slice(0, end)) {
-    if (!["-sidestart", "-sideend"].includes(fact.kind) || !fact.args[0]?.startsWith(side)) continue;
+    // Court Change swaps every entry hazard (the only conditions read here), so exchanging the whole lists is exact for them.
+    if (fact.kind === "-swapsideconditions") { sides = { p1: sides.p2!, p2: sides.p1! }; continue; }
+    const conditions = sides[String(fact.args[0] ?? "").slice(0, 2)];
+    if (!["-sidestart", "-sideend"].includes(fact.kind) || !conditions) continue;
     const name = id(fact.args[1]?.replace(/^move:\s*/i, ""));
     if (fact.kind === "-sidestart") conditions.push(name);
     else for (let index = conditions.indexOf(name); index >= 0; index = conditions.indexOf(name)) conditions.splice(index, 1);
   }
-  return conditions;
+  return sides[side] ?? [];
 }
 
 function fieldOnAt(facts: Fact[], name: RegExp, end: number) {

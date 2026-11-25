@@ -22,6 +22,15 @@ from urllib.parse import urlsplit
 from candidate_worker import install, policy_members, worker_module
 from batched_inference import Batcher, MLXBatcher, client_policy
 
+PEER_RESET = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+
+
+def reset_after_terminal(exc, session):
+    """True when the seat client reset the connection after its game ended (the decoder saw the terminal frame and no
+    decision is pending). That is a closed connection, not a failed session: on Windows loopback a client that closes
+    with unread bytes resets instead of closing (WinError 64), after every decision of a complete game was served."""
+    return isinstance(exc, PEER_RESET) and session is not None and bool(session.decoder.terminal) and session.pending is None
+
 
 def allocator_memory(pool):
     """The MLX allocator counters cover the process, not each policy."""
@@ -51,7 +60,7 @@ def terminal_result(battle, complete):
 
 
 class Session:
-    def __init__(self,worker,batcher,hello,out,spec=None,purpose="selfplay",lead=None):
+    def __init__(self,worker,batcher,hello,out,spec=None,purpose="selfplay",lead=None,trace=None):
         self.w, self.hello, self.out = worker, hello, out
         self.spec = spec
         if purpose not in ("selfplay","progress"):raise ValueError("Unknown replay purpose")
@@ -63,6 +72,21 @@ class Session:
         seed = worker.side_seed(hello["seed"],hello["side"])
         self.policy = client_policy(worker,batcher,seed,hello.get("temperature",1.))
         self.policy.capture_teacher = purpose=="selfplay" and spec is not None and spec.get("kind")=="ensemble"
+        if spec is not None and spec.get("observationAlias") is not None:
+            from format_alias import install
+            install(self.policy)
+        if spec is not None and spec.get("logitOffsets") is not None:
+            from switch_tera_offsets import install as install_offsets
+            install_offsets(self.policy,spec["logitOffsets"])
+        if spec is not None and spec.get("actorEnsemble") is not None:
+            from actor_ensemble import install as install_ensemble
+            install_ensemble(self.policy,spec["actorEnsemble"])
+        if spec is not None and spec.get("actorResidual") is not None:
+            from actor_residual import install as install_residual
+            install_residual(self.policy,spec["actorResidual"])
+        if trace is not None:
+            from format_alias import install_trace
+            install_trace(self.policy,trace/f"{hello['game']}-{hello['side']}.jsonl")
         self.rng = random.Random(seed)
         self.serial, self.pending, self.committed = 0, None, None
         self.states, self.actions, self.retries = [], [], 0
@@ -129,6 +153,7 @@ class Session:
         from metamon.interface import UniversalState
         import lz4.frame
         d, h = self.decoder,self.hello
+        if hasattr(self.policy,"trace_stream"):self.policy.trace_stream.close()
         complete = d.terminal and self.pending is None and error is None
         if d.battle is not None and self.states:
             result, score = terminal_result(d.battle, complete)
@@ -193,17 +218,21 @@ async def serve(a,pool):
             stats["connections"] += 1
             with (a.out/"sessions.jsonl").open("a") as ledger:
                 ledger.write(json.dumps({"event":"started","time":time.time(),**hello})+"\n")
-            session = Session(worker,batcher,hello,a.out,spec,a.purpose,lead)
+            session = Session(worker,batcher,hello,a.out,spec,a.purpose,lead,
+                              a.out/"decision-traces" if a.decision_trace else None)
             writer.write(b'{"ready":true}\n');await writer.drain()
             while raw := await asyncio.wait_for(reader.readline(),180):
                 message = json.loads(raw)
                 response = await asyncio.to_thread(session.handle,message)
                 writer.write((json.dumps(response)+"\n").encode());await writer.drain()
         except Exception as e:
-            error = f"{type(e).__name__}: {e}"
-            print(error,file=sys.stderr,flush=True)
-            if session:
-                writer.write((json.dumps({"version":session.w.VERSION,"id":session.serial,"ok":False,"error":"official_action"})+"\n").encode())
+            if reset_after_terminal(e, session):
+                print(f"{type(e).__name__} after the terminal frame of {key}: treated as a closed connection",file=sys.stderr,flush=True)
+            else:
+                error = f"{type(e).__name__}: {e}"
+                print(error,file=sys.stderr,flush=True)
+                if session:
+                    writer.write((json.dumps({"version":session.w.VERSION,"id":session.serial,"ok":False,"error":"official_action"})+"\n").encode())
         finally:
             if session:
                 complete = session.finish(error)
@@ -222,7 +251,10 @@ async def serve(a,pool):
             total["mlxMemory"] = allocator_memory(pool)
             a.out.joinpath("collector-stats.json").write_text(json.dumps({**stats,**total,"active":len(active),
                 "models":{name:row[1].stats for name,row in pool.items()},"updated":time.time()},indent=2))
-            writer.close();await writer.wait_closed()
+            try:
+                writer.close();await writer.wait_closed()
+            except OSError:  # the peer already reset; nothing is left to flush
+                pass
 
     endpoint=a.socket
     if endpoint.startswith('tcp://'):
@@ -251,7 +283,9 @@ def load_policy(a,member):
     asset.parent.mkdir(parents=True)
     if os.name=='nt':os.link(member['path'],asset)
     else:asset.symlink_to(member["path"])
-    if member["policyId"]!="metamon:Kakuna:epoch34":
+    if (member["policyId"]!="metamon:Kakuna:epoch34" and member.get("observationAlias") is None
+            and member.get("logitOffsets") is None and member.get("actorResidual") is None
+            and member.get("actorEnsemble") is None):
         install(worker,asset,member["sha256"],a.checkpoint,member["policyId"])
     worker.check_runtime(asset)
     if a.backend=="torch-cuda-flex":
@@ -301,6 +335,7 @@ def main():
     p.add_argument("--purpose",choices=["selfplay","progress"],default="selfplay")
     p.add_argument("--lead-checkpoint",type=Path)
     p.add_argument("--lead-sha256")
+    p.add_argument("--decision-trace",action="store_true",help="log model inputs and draws per session")
     a = p.parse_args()
     if (a.backend == "mlx-backbone") != bool(a.mlx_configs):raise ValueError("Explicit MLX configuration required")
     if bool(a.lead_checkpoint)!=bool(a.lead_sha256):raise ValueError("Explicit lead path/hash binding required")
@@ -314,6 +349,9 @@ def main():
         if member["sha256"] not in loaded:loaded[member["sha256"]] = load_policy(a,member)
         worker,batcher = loaded[member["sha256"]]
         pool[member["name"]] = (worker,batcher,member)
+        if member.get("actorEnsemble") is not None:
+            from actor_ensemble import preload
+            preload(member["actorEnsemble"],a.source)
     # freeze_pile.py binds the decoder using this existing manifest seam.
     import metamon.env.metamon_battle
     from export_candidate import digest

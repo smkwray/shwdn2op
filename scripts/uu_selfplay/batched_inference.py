@@ -91,6 +91,8 @@ class Batcher:
             self.logits = vec.detach()
             return original(vec,*args,**kwargs)
         distribution.forward = capture_logits
+        # Input of the actor's output layer, read only by opt-in actor-residual clients.
+        base.policy.actor.out.register_forward_hook(lambda _m, inputs, _o: setattr(self, "features", inputs[0].detach()))
         self.thread = threading.Thread(target=self.run, name="shared-policy", daemon=True)
         self.thread.start()
 
@@ -126,40 +128,75 @@ class Batcher:
     def _forward(self, jobs):
         if len({id(owner) for owner,_,_ in jobs}) != len(jobs):
             raise ValueError("Concurrent requests from the same recurrent state")
-        inputs = [x for _,x,_ in jobs]
-        states = [x["hidden_state"] for x in inputs]
-        hidden = pack_hidden(states)
-        obs = {k:torch.cat([x["obs"][k] for x in inputs]) for k in inputs[0]["obs"]}
-        rl2s = torch.cat([x["rl2s"] for x in inputs])
-        times = torch.cat([x["time_idxs"] for x in inputs])
+        owners = [owner for owner,_,_ in jobs]
+        ensemble = [getattr(o,"actor_ensemble",None) is not None for o in owners]
+        if any(e and (getattr(o,"temperature",1.)!=1. or getattr(o,"logit_offsets",None) is not None
+                      or getattr(o,"actor_residual",None) is not None) for o,e in zip(owners,ensemble)):
+            raise ValueError("The actor ensemble runs alone at temperature 1")
+        if any(ensemble) and self.base.experiment.DEVICE.type!="cpu":
+            raise ValueError("The actor ensemble runs beside the CPU reference base")
+        # An ensemble row's distribution is its members' mixture alone, so it skips the base pass: the base never
+        # sees it and its base recurrent state stays unread. Base rows keep every hook, in their own batch.
+        base_rows = [i for i,e in enumerate(ensemble) if not e]
         if self.base.experiment.DEVICE.type == "cuda":
             torch.cuda.synchronize()
         start = time.monotonic()
         kernel = capacity_kernel(self.base.policy) if self.base.experiment.DEVICE.type=="cuda" and getattr(self.base.experiment,'compiledFlex',True) else contextlib.nullcontext()
+        rows = [None]*len(jobs)
         with torch.no_grad(), self.base.experiment.caster(), kernel:
-            _, hidden = self.base.policy.get_actions(obs=obs, rl2s=rl2s, time_idxs=times,
-                                                     hidden_state=hidden, sample=False)
-            probabilities = self.base.last_dist.probs.detach()
-            temperatures = [getattr(owner,"temperature",1.) for owner,_,_ in jobs]
-            if any(t!=1. for t in temperatures):
-                probabilities = temperature_probabilities(self.base.policy.actor.policy_dist,
-                    self.logits,probabilities,temperatures)
-        unpack_hidden(hidden, states)
+            if base_rows:
+                probabilities = self._base_probabilities([jobs[i] for i in base_rows])
+                for k,i in enumerate(base_rows):rows[i] = probabilities[k:k+1]
+            if any(ensemble):
+                from actor_ensemble import component_probabilities, mixture
+                for i,(owner,x,_) in enumerate(jobs):
+                    if ensemble[i]:
+                        rows[i] = mixture(component_probabilities(owner,x["obs"],x["rl2s"],x["time_idxs"]))
         if self.base.experiment.DEVICE.type == "cuda":
             torch.cuda.synchronize()
         self.stats["inferenceSeconds"] += time.monotonic()-start
         self.stats["batches"] += 1
         self.stats["decisions"] += len(jobs)
         self.stats["maxBatch"] = max(self.stats["maxBatch"],len(jobs))
-        for i,(owner,_,future) in enumerate(jobs):
-            probs = probabilities[i:i+1].clone()
+        for i,(owner,x,future) in enumerate(jobs):
+            probs = rows[i].clone()
             owner.last_dist = SimpleNamespace(probs=probs)
             # Categorical.sample draws once for every gamma, then get_actions
             # selects the primary gamma. Preserve that number/order of draws.
             draws = torch.multinomial(probs.reshape(-1,probs.shape[-1]),1,
                                       generator=owner.generator)
             action = draws.reshape(*probs.shape[:-1],1)[...,-1,:]
-            future.set_result((action,states[i]))
+            future.set_result((action,x["hidden_state"]))
+
+    def _base_probabilities(self, jobs):
+        """One base forward over these rows with every per-client hook; advances their recurrent states."""
+        inputs = [x for _,x,_ in jobs]
+        states = [x["hidden_state"] for x in inputs]
+        hidden = pack_hidden(states)
+        obs = {k:torch.cat([x["obs"][k] for x in inputs]) for k in inputs[0]["obs"]}
+        rl2s = torch.cat([x["rl2s"] for x in inputs])
+        times = torch.cat([x["time_idxs"] for x in inputs])
+        _, hidden = self.base.policy.get_actions(obs=obs, rl2s=rl2s, time_idxs=times,
+                                                 hidden_state=hidden, sample=False)
+        probabilities = self.base.last_dist.probs.detach()
+        temperatures = [getattr(owner,"temperature",1.) for owner,_,_ in jobs]
+        if any(t!=1. for t in temperatures):
+            probabilities = temperature_probabilities(self.base.policy.actor.policy_dist,
+                self.logits,probabilities,temperatures)
+        residuals = [getattr(owner,"actor_residual",None) for owner,_,_ in jobs]
+        if any(r is not None for r in residuals):
+            if any(t!=1. for t in temperatures) or any(getattr(o,"logit_offsets",None) is not None for o,_,_ in jobs):
+                raise ValueError("The actor residual runs alone at temperature 1")
+            from actor_residual import residual_probabilities
+            probabilities = residual_probabilities(self.base.policy.actor.policy_dist,
+                self.logits,self.features,residuals,probabilities)
+        offsets = [getattr(owner,"logit_offsets",None) for owner,_,_ in jobs]
+        if any(o is not None for o in offsets):
+            from switch_tera_offsets import offset_probabilities
+            probabilities = offset_probabilities(self.base.policy.actor.policy_dist,
+                self.logits,obs["illegal_actions"],offsets,probabilities)
+        unpack_hidden(hidden, states)
+        return probabilities
 
 
 class MLXBatcher(Batcher):

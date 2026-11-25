@@ -16,7 +16,7 @@ Changes from upstream, all in `metamon/` (`diff -r` against an upstream checkout
 | `rl/metamon_to_amago.py`, `rl/train.py` | pass `traj_save_len` as an int (amago 3.4.0's float default `1e10` fails `random.randint`) |
 | `backend/team_preview/preview.py` | a format with no tokenizer token (`gen9uu`) gets no format prefix, in both training and inference; the preview trainer accepts `--val_dset_root` (a separate validation set) and `--init_checkpoint` |
 | `data/parsed_replay_dset.py` | a native replay with a `schema` field is validated with `interface.replay_outcome` when loaded |
-| `interface.py` | states carry explicit terminal and roster provenance (`player_remaining`, `battle_complete`, `terminal_score`); `state_outcome`/`replay_outcome` validate it and never infer a draw from missing flags; the HP-change reward term is a reusable `hp_change` |
+| `interface.py` | states carry explicit terminal and roster provenance (`player_remaining`, `battle_complete`, `terminal_score`); `state_outcome`/`replay_outcome` validate it and never infer a draw from missing flags. No reward class is added: Kakuna keeps upstream's `AggressiveShapedReward`, the reward the advisor feeds through rl2 |
 | `rl/custom_agent.py` | the BC actor head and optional importance-sampling correction are computed only when enabled; when disabled, a zero-weighted term keeps BC gradients, AdamW decay and optimizer resume state unchanged |
 | `rl/finetune.py` | a `--reward_function` override is resolved before the agent is built, so it reaches the agent |
 

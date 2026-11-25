@@ -97,7 +97,7 @@ if metadata['checkpoint_sha256'] != expected or metadata['weights_sha256'] != di
     raise RuntimeError('Converted weights provenance mismatch')
 launch = {'command': str(python), 'args': ['-B', '-u', str(root / 'scripts/metamon_port/mlx_worker.py'),
     '--checkpoint', str(checkpoint), '--seed', '{seed}', '--seed-per-side'],
-    'workerSha256': '917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9'}
+    'workerSha256': json.loads((root / 'scripts/uu_selfplay/source-pins.json').read_text())['worker']['sha256']}
 config = out / 'metamon-live-mlx.json'
 config.write_text(json.dumps(launch, indent=2) + '\n')
 print(f'Ready for local qualification. Launch config: {config}')

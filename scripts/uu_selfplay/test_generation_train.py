@@ -4,8 +4,10 @@ import copy
 from types import SimpleNamespace
 from pathlib import Path
 import json
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 from generation_train import (RunState, bounded_nstep_return, set_critic_warmup,
@@ -122,6 +124,53 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"identity"):RunState(e,"different").load_state_dict(checkpoint)
         f.seq_enabled = False
         with self.assertRaisesRegex(ValueError,"Filter"):RunState(e,"same").load_state_dict(checkpoint)
+
+
+class LegalMaskLaunchTests(unittest.TestCase):
+    """A data-bound identity (the frozen-binding generation recipe) may only train on request-legal masks; the check
+    runs from the identity alone, before the data manifest, the binding receipt or any native code is touched."""
+
+    def launch(self,identity,data=True):
+        import generation_train
+        from metamon.rl.metamon_to_amago import MetamonAMAGOExperiment
+        names = ("__post_init__","init_optimizer","start","load_checkpoint_from_path","train_step","save_checkpoint")
+        saved = {n:MetamonAMAGOExperiment.__dict__[n] for n in names if n in MetamonAMAGOExperiment.__dict__}
+        self.addCleanup(lambda:[setattr(MetamonAMAGOExperiment,n,v) for n,v in saved.items()])
+        scratch = tempfile.TemporaryDirectory(prefix="legal-launch-");self.addCleanup(scratch.cleanup)
+        tmp = Path(scratch.name);path = tmp/"identity.json";path.write_text(json.dumps(identity))
+        argv = ["generation_train","--out",str(tmp/"updates.jsonl"),"--identity",str(path)]
+        if data:  # absent files: any data load before the check would fail differently
+            argv += ["--data-manifest",str(tmp/"absent-manifest.json"),"--data-binding",str(tmp/"absent-receipt.json")]
+        argv += ["--","--reward_function","AggressiveShapedReward"]
+        with mock.patch.object(sys,"argv",argv),mock.patch.object(generation_train.runpy,"run_module") as native:
+            try:generation_train.main()
+            finally:self.native_calls = native.call_args_list
+        return self.native_calls
+
+    def bound(self,**extra):
+        return dict(purpose="generation",rewardFunction="AggressiveShapedReward",
+                    dataProof=dict(manifestSha256="0"*64,verifiedPOVs={}),dataBinding=dict(receiptSha256="0"*64),**extra)
+
+    def test_data_bound_identity_without_the_request_legal_mask_never_loads_data(self):
+        for identity,message in [(self.bound(),"A data-bound identity must declare legalMask 'request-legal-sidecar'"),
+                                 (self.bound(legalMask=None),"A data-bound identity must declare legalMask"),
+                                 (self.bound(legalMask="maybe-valid"),"Unknown legal mask 'maybe-valid'")]:
+            with self.subTest(identity.get("legalMask","absent")):
+                with self.assertRaisesRegex(ValueError,message):self.launch(identity)
+                self.assertEqual(self.native_calls,[])
+
+    def test_data_bound_identity_with_the_key_proceeds_to_its_data(self):
+        with self.assertRaises(FileNotFoundError):self.launch(self.bound(legalMask="request-legal-sidecar"))
+        self.assertEqual(self.native_calls,[])
+
+    def test_older_identity_without_a_data_binding_launches_unchanged(self):
+        from metamon.data.parsed_replay_dset import MetamonDataset
+        native_load = MetamonDataset.load_filename
+        calls = self.launch(dict(purpose="generation",rewardFunction="AggressiveShapedReward"),data=False)
+        self.assertEqual(len(calls),1);self.assertEqual(calls[0].args,("metamon.rl.finetune",))
+        self.assertIs(MetamonDataset.load_filename,native_load)
+        with self.assertRaisesRegex(ValueError,"Unknown legal mask"):
+            self.launch(dict(purpose="generation",rewardFunction="AggressiveShapedReward",legalMask="other"),data=False)
 
 
 if __name__=="__main__":unittest.main()

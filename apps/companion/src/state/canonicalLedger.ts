@@ -55,7 +55,7 @@ export interface CanonicalLedger {
   recoveryQuarantines: Array<{ observationId: string; reason: string }>;
 }
 const metadataTags = new Set(["init", "title", "player", "tier", "gametype", "teamsize"]);
-const semanticTags = new Set([...metadataTags, "poke", "start", "clearpoke", "teampreview", "turn", "request", "switch", "drag", "replace", "move", "cant", "faint", "-damage", "-heal", "-status", "-curestatus", "-boost", "-unboost", "-setboost", "-clearboost", "-clearallboost", "-start", "-end", "-ability", "-endability", "-item", "-enditem", "-terastallize", "-activate", "detailschange", "-formechange", "-transform", "-weather", "-fieldstart", "-fieldend", "-sidestart", "-sideend", "-supereffective", "-resisted", "-immune", "-crit", "-fail", "-miss", "-hitcount", "-singleturn", "upkeep", "win", "tie"]);
+const semanticTags = new Set([...metadataTags, "poke", "start", "clearpoke", "teampreview", "turn", "request", "switch", "drag", "replace", "move", "cant", "faint", "-damage", "-heal", "-status", "-curestatus", "-boost", "-unboost", "-setboost", "-clearboost", "-clearallboost", "-start", "-end", "-ability", "-endability", "-item", "-enditem", "-terastallize", "-activate", "detailschange", "-formechange", "-transform", "-weather", "-fieldstart", "-fieldend", "-sidestart", "-sideend", "-swapsideconditions", "-supereffective", "-resisted", "-immune", "-crit", "-fail", "-miss", "-hitcount", "-singleturn", "upkeep", "win", "tie"]);
 export function isCanonicalTimelineLine(line: string) {
   const tag = line.split("|")[1] ?? "";
   return semanticTags.has(tag) && !metadataTags.has(tag) && tag !== "request";
@@ -436,8 +436,11 @@ export function annotateCanonicalRoom(ledger: CanonicalLedger, room: any) {
       entry.instanceId = instance?.id; entry.appearanceId = subject.appearanceId;
       entry.identityStatus = subject.appearanceId ? ledger.appearances[subject.appearanceId]?.resolution : "resolved";
       entry.factIds = ledger.facts.filter((fact) => entry.observationIds.includes(`${fact.source.observationId}#${fact.source.lineIndex}`)).flatMap((fact) => supportingFacts(ledger, fact));
-      for (const fact of ledger.facts.slice(0, startFact ? ledger.facts.indexOf(startFact) : 0)) {
-        if (fact.kind === "-sidestart" && fact.args[0]?.startsWith(entry.side) && entry.hazards.includes(fact.args[1])) entry.factIds.push(fact.id);
+      // Walk back from the entry: each Court Change swap moved the hazards from the other side.
+      let side: string = entry.side;
+      for (const fact of ledger.facts.slice(0, startFact ? ledger.facts.indexOf(startFact) : 0).reverse()) {
+        if (fact.kind === "-swapsideconditions") { side = side === "p1" ? "p2" : "p1"; entry.factIds.push(fact.id); }
+        if (fact.kind === "-sidestart" && fact.args[0]?.startsWith(side) && entry.hazards.includes(String(fact.args[1] ?? "").replace(/^move:\s*/i, ""))) entry.factIds.push(fact.id);
       }
       entry.factIds = unique(entry.factIds);
     }
@@ -767,7 +770,7 @@ export function reduceCanonicalLedger(ledger: CanonicalLedger, prior?: { ledger:
             return owner?.id === attacker.id || owner?.id === defender.id || entry.requestSlots?.some((subject) => [attacker.id, defender.id].includes(subject.instanceId ?? ""))
               || (entry.kind === "-activate" && /^(?:move: )?skill swap$/i.test(entry.args[1] ?? "")
                 && Object.values(entry.references).some((subject) => [attacker.id, defender.id].includes(resolvedInstance(ledger, subject)?.id ?? "")))
-              || ["-weather", "-fieldstart", "-fieldend", "-sidestart", "-sideend", "-clearallboost"].includes(entry.kind) ? [priorPosition] : [];
+              || ["-weather", "-fieldstart", "-fieldend", "-sidestart", "-sideend", "-swapsideconditions", "-clearallboost"].includes(entry.kind) ? [priorPosition] : [];
           });
           window = { fact, attacker: tagMon(attackerMon, fact.subject), defender: tagMon(defenderMon, fact.references[2]!), field: structuredClone(view.field),
             safe: !suppressedAtMove, hits: 0, percent: 0, targetKey: defenderKey!, parts: [position, [position, fact.references[2]!], ...prior] };

@@ -25,7 +25,7 @@ import time
 
 K = Path(__file__).resolve().parent
 WORKER = K.parents[1] / "scripts" / "metamon-worker.py"
-WORKER_SHA = "917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9"
+WORKER_SHA = json.loads((WORKER.parent / "uu_selfplay/source-pins.json").read_text())["worker"]["sha256"]  # the one worker pin
 GAMES = ["drew-uu03-b-p2-s3", "alex-uu01-b-p1-s3", "avery-uu01-b-p2-s3"]
 
 

@@ -49,5 +49,41 @@ class DeletionGuards(unittest.TestCase):
         self.exercise(True)
 
 
+class WithinJobDeduplication(unittest.TestCase):
+    def test_identical_files_cross_the_network_once(self):
+        # Closed eval dirs repeat byte-identical baseline envelopes across runs; sending each copy again
+        # doubles transfer time and archive space for no extra evidence.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); scope = root/'closed'; scope.mkdir()
+            rows = []
+            for name in ('a.jsonl', 'b.jsonl'):
+                with (scope/name).open('wb') as stream:
+                    stream.truncate(51*2**20)
+                stat = (scope/name).stat()
+                rows.append(dict(path='closed/'+name, bytes=stat.st_size, mtimeNs=stat.st_mtime_ns))
+            digest = archive_bulk.sha(scope/'a.jsonl')
+            job = dict(schema='closed-bulk-archive@1', root=str(root), scopes=['closed'], protectedPaths=[],
+                       hashes={}, out=str(root/'result'), stopByUnix=time.time()+60,
+                       destinationHost='archive-host', destinationRoot='/archive', files=rows)
+            config = root/'job.json'; config.write_text(json.dumps(job))
+            reply = lambda **fields: SimpleNamespace(stdout=json.dumps(fields))
+            space = dict(freeBytes=10**12, totalBytes=2*10**12)
+            replies = [reply(sha256=None, **space), reply(), reply(), reply(sha256=digest),  # a: probe, part, scp, proof
+                       reply(sha256=None, **space), reply(sha256=digest)]                  # b: probe, link proof
+            with patch.object(sys, 'argv', ['archive', '--job', str(config)]), \
+                    patch.object(archive_bulk.subprocess, 'run', side_effect=replies) as remote:
+                archive_bulk.main()
+            commands = [call.args[0][0] for call in remote.call_args_list]
+            self.assertEqual(commands.count('scp'), 1)
+            link = remote.call_args_list[-1].kwargs['input']
+            self.assertIn("os.link(source,target)", link)
+            self.assertIn("'/archive/closed/a.jsonl'", link)
+            self.assertIn("'/archive/closed/b.jsonl'", link)
+            report = json.loads((root/'result/status.json').read_bytes())
+            self.assertEqual(report['phase'], 'COMPLETED')
+            self.assertEqual(report['deletedBytes'], 2*51*2**20)
+            self.assertFalse((scope/'a.jsonl').exists() or (scope/'b.jsonl').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

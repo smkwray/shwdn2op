@@ -4,6 +4,9 @@ clicks real buttons; side B is a plain local browser that picks Showdown's defau
 strip must show Metamon's pick, damage notes, speed and the threats table, on screen and uncovered, with the picked
 control marked in words; a forced switch marks the picked switch, a Tera pick marks Showdown's Terastallize checkbox.
 A separate test companion on :6128 with a throwaway history keeps test battles out of the owner's real history.
+Every battle is invite-only (Showdown's /inviteonlynext: hidden, with a password room id, and modjoin %), so no one but the
+two test accounts can watch it; a battle that does not say so is aborted. --spectator-probe also has a third test account
+try to join the first battle by its exact room id, and the run fails unless Showdown refuses it.
 
 Modes:
   normal | team4 (opponent brings 4) | swkill (extension service worker killed mid-battle) | idle (80 s on one decision)
@@ -23,7 +26,7 @@ one) instead of the public one: the same public client page, extension and proto
 test browsers only (an init script), loopback access is granted to the Showdown origin, and only that server's own TLS
 key is trusted. No public battle rate limit applies, so modes can run at once (--test-port gives each its companion).
 Usage: python3 scripts/extension_e2e.py MODE [DECISIONS] [--browser chrome|vivaldi] [--attach-a URL --attach-forward U@H]
-       [--server public|https://127.0.0.1:PORT] [--test-port PORT]
+       [--server public|https://127.0.0.1:PORT] [--test-port PORT] [--team FILE] [--spectator-probe]
 The last line is "RESULT <mode> <browser> PASS|FAIL ...". Exit status 0 only on PASS."""
 import argparse, base64, hashlib, json, os, pathlib, re, signal, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
@@ -39,11 +42,31 @@ ap = argparse.ArgumentParser()
 ap.add_argument("mode", choices=MODES); ap.add_argument("decisions", nargs="?", type=int, default=7)
 ap.add_argument("--browser", choices=("chrome", "vivaldi"), default="chrome")
 ap.add_argument("--attach-a"); ap.add_argument("--attach-forward")
+ap.add_argument("--worker-config", type=pathlib.Path, help="isolated test worker launch config; never a live config")
 ap.add_argument("--pick-max", type=float, default=float(os.environ.get("E2E_PICK_MAX_S", "2.5")),
                 help="seconds from a request reaching the page to Metamon's pick on screen")
 ap.add_argument("--server", default="public", help="public, or https://127.0.0.1:PORT (a loopback Showdown server)")
 ap.add_argument("--test-port", type=int, default=6128, help="this run's own test companion port")
+ap.add_argument("--team", type=pathlib.Path, default=ROOT / "examples/gen9uu-scizor-proposal.txt", help="both sides' team (Showdown export)")
+ap.add_argument("--spectator-probe", action="store_true",
+                help="a third test account tries to join the first battle; the run fails unless Showdown refuses it")
 args = ap.parse_args()
+
+def test_worker_config(override, attach_a, attach_forward):
+    if override is None:
+        return ROOT / "config/local/metamon-live.json"
+    if attach_a or attach_forward:
+        raise ValueError("--worker-config forbids --attach-a and --attach-forward")
+    path = override.resolve(strict=True)
+    live_configs = [ROOT / "config/local/metamon-live.json", * (ROOT / "config").glob("metamon-live*.json")]
+    if any(p.exists() and path.samefile(p) for p in live_configs):
+        raise ValueError("--worker-config must not reference a live config")
+    return path
+
+try:
+    worker_config = test_worker_config(args.worker_config, args.attach_a, args.attach_forward)
+except (OSError, ValueError) as exc:
+    ap.error(str(exc))
 MODE, N = args.mode, args.decisions
 if args.attach_a and MODE not in ATTACH_MODES: sys.exit(f"{MODE} would disturb the attached browser; attach supports {ATTACH_MODES}")
 if args.attach_a and not args.attach_forward: sys.exit("--attach-a needs --attach-forward USER@HOST so the remote extension reaches the test companion")
@@ -70,7 +93,7 @@ EXT = str(ROOT / "apps/extension")
 CFT = sorted(pathlib.Path.home().glob("Library/Caches/ms-playwright/chromium-*/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
              key=lambda p: int(re.search(r"chromium-(\d+)", str(p)).group(1)))[-1]
 VIVALDI = "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"
-TEAM = (ROOT / "examples/gen9uu-scizor-proposal.txt").read_text()
+TEAM = args.team.read_text()
 TEAM_B = "\n\n".join(TEAM.strip().split("\n\n")[:4]) if MODE == "team4" else TEAM
 PIVOTS = ("U-turn", "Volt Switch", "Chilly Reception", "Flip Turn", "Parting Shot")
 log = open(OUT / "log.txt", "w")
@@ -82,7 +105,7 @@ latencies, peak, timeline = [], {"workers": 0, "rss_mb": []}, []
 
 # ---------- test companion ----------
 desc = sorted((ROOT / "tmp/meta-priors").glob("*.descriptor.json"))
-launch = ROOT / "config/local/metamon-live.json"
+launch = worker_config
 if MODE == "capacity":  # same worker, a limit of 2 so a third battle must wait
     cfg = json.loads(launch.read_text()); cfg["maxWorkers"] = 2
     launch = OUT / "launch-capacity.json"; launch.write_text(json.dumps(cfg))
@@ -193,6 +216,10 @@ REQ = """r => { const room = app.rooms[r], q = room?.request; if (!q) return nul
   const foe = q.side?.id === 'p1' ? 'p2' : 'p1'; let gone = false;
   for (const l of room.battle?.stepQueue || []) { if (l.startsWith(`|switch|${foe}a`) || l.startsWith(`|drag|${foe}a`)) gone = false; if (l.startsWith(`|faint|${foe}a`)) gone = true; }
   return {rqid: q.rqid, tp: !!q.teamPreview, wait: !!q.wait, force: !!(q.forceSwitch && q.forceSwitch[0]), foeGone: gone}; }"""
+STALL = """r => { const room = app.rooms[r], q = room?.request;
+  return {rqid: q?.rqid ?? null, wait: !!q?.wait, tp: !!q?.teamPreview, choice: room?.choice ? JSON.stringify(room.choice).slice(0, 300) : null,
+    lb: (window.__lb || {})[r] ?? null, controls: (room?.$controls?.text() || '').replace(/\\s+/g, ' ').slice(0, 300),
+    log: (room?.battle?.stepQueue || []).slice(-12)}; }"""
 
 def name(pg, n):
     for _ in range(5):
@@ -240,11 +267,28 @@ class Battle:
         self.last, self.step, self.waited, self.first_seen, self.done, self.pivoted = None, 0, time.time(), {}, False, False
     def ended(self): return self.a.evaluate("r => !!app.rooms[r]?.battle?.ended", self.room)
 
+# Showdown's own battle privacy (server/chat-commands/room-settings.ts, pokemon-showdown 0.11.11): /inviteonlynext makes the
+# sender's next battle hidden (a password room id) and modjoin %, so a non-player is refused even with the exact room id.
+# /ionext is now only an error message there. Any one player's setting applies to the room.
+INVITE_ONLY = "/inviteonlynext"
+IS_INVITE_ONLY = "r => r.endsWith('pw') && (app.rooms[r]?.battle?.stepQueue || []).some(l => l.includes('This battle is invite-only!'))"
+def join_verdict(frames, room):
+    """Showdown's answer to a /join of `room`, from the joining page's raw socket frames: refused, joined or no answer."""
+    for frame in frames:
+        for message in (json.loads(frame[1:]) if frame.startswith("a[") else [frame]):
+            head, _, body = message.partition("\n")
+            if head != f">{room}": continue
+            for line in body.split("\n"):
+                if line.startswith("|noinit|"): return "refused", line
+                if line.startswith("|init|"): return "joined", line
+    return "no answer", ""
+
 def challenge(a, b, na, nb, team_b, label):
     before = set(rooms_of(a)); new = []
     # Setup only (not the advisor under test): late in a matrix the site sometimes ignores a guest challenge; one logged
     # retry after a pause, then fail with evidence.
     for attempt in range(2):
+        act(b, f"() => app.send('{INVITE_ONLY}')")  # the challenger's setting; Showdown resets it once a battle starts
         act(b, "t => app.send('/utm ' + Storage.packTeam(Storage.importTeam(t)))", team_b)
         act(b, "n => app.send('/challenge ' + n + ', gen9uu')", na); a.wait_for_timeout(3000); a.evaluate("n => app.send('/accept ' + n)", nb)
         for _ in range(60):
@@ -257,6 +301,12 @@ def challenge(a, b, na, nb, team_b, label):
         if attempt == 0: a.wait_for_timeout(30000)
     else: raise RuntimeError(f"{label}: the challenge did not start a battle")
     room = new[0]; say(f"battle {label}: {room}")
+    for _ in range(20):
+        if a.evaluate(IS_INVITE_ONLY, room): break
+        a.wait_for_timeout(500)
+    else:
+        evidence(a, f"{label}-not-invite-only")
+        raise RuntimeError(f"{label}: {room} is not invite-only; aborting so no outside spectator can watch the test battle")
     for _ in range(40):
         if any(r["roomId"] == room for r in live()["rooms"]): break
         a.wait_for_timeout(500)
@@ -264,7 +314,7 @@ def challenge(a, b, na, nb, team_b, label):
     return Battle(label, a, b, room)
 
 def opponent(bt, lead="123456"):
-    act(bt.b, "([r, lead]) => { const q = app.rooms[r]?.request; if (q && !q.wait && q.rqid !== (window.__lb || {})[r]) { (window.__lb ||= {})[r] = q.rqid; q.teamPreview ? app.send('/team ' + lead, r) : app.send('/choose default', r); } }", [bt.room, lead])
+    act(bt.b, "([r, lead]) => { const q = app.rooms[r]?.request; if (q && !q.wait && q.rqid !== (window.__lb || {})[r]) { (window.__lb ||= {})[r] = q.rqid; app.rooms[r].sendDecision(q.teamPreview ? 'team ' + lead : 'choose default'); } }", [bt.room, lead])  # the client's own path: it appends the request's rqid as Showdown's buttons do
 
 def sample_workers():
     pids = [r["pid"] for r in live()["rooms"] if r["pid"]]
@@ -285,7 +335,11 @@ def decide(bt, hooks):
     opponent(bt, "312456" if MODE == "guards" else "123456")
     q = bt.a.evaluate(REQ, bt.room)
     if not q or q["wait"] or q["rqid"] == bt.last:
-        if time.time() - bt.waited > 120: fails.append(f"{bt.label}: stalled after step {bt.step}"); bt.done = True
+        if time.time() - bt.waited > 120:
+            fails.append(f"{bt.label}: stalled after step {bt.step}"); bt.done = True
+            try:  # which side is stuck: each side's pending request, sent choice and last log lines
+                (OUT / f"stall-{bt.label}.json").write_text(json.dumps({side: pg.evaluate(STALL, bt.room) for side, pg in (("a", bt.a), ("b", bt.b))}, indent=1))
+            except Exception as e: say(f"  (stall diagnostics unavailable: {e})")
         return False
     bt.first_seen.setdefault(q["rqid"], time.time())
     hooks.get("before", lambda bt, q: None)(bt, q)
@@ -466,12 +520,15 @@ try:
             if BROWSER != "attach": A.add_init_script(TIMELINE); use_server(A)  # never into the owner's browser
             say("test browser", BROWSER, "extension", ext_id, "companion", f"http://127.0.0.1:{TEST_PORT}", "server", args.server)
             bb = p.chromium.launch(executable_path=str(CFT), headless=True, args=[f"--ignore-certificate-errors-spki-list={SPKI}"] if SPKI else [])
-            def opponent_page(n):
+            def opponent_page(n, frames=None):
                 # The opponent is test scaffolding: only Showdown itself loads there. Its third-party ad scripts twice froze
                 # an opponent renderer outright (no JS, no screenshot) mid-matrix (2026-10-22).
                 ctx = bb.new_context(); use_server(ctx)
                 ctx.route("**/*", lambda route: route.continue_() if re.search(r"(^|\.)(pokemonshowdown\.com|psim\.us)$" + (r"|^127\.0\.0\.1$" if LOCAL else ""), urllib.parse.urlparse(route.request.url).hostname or "") or route.request.url.startswith("data:") else route.abort())
-                pg = ctx.new_page(); ready(pg); name(pg, n); return pg
+                pg = ctx.new_page()
+                if frames is not None:  # record the raw socket frames from the first connection on
+                    pg.on("websocket", lambda ws: ws.on("framereceived", lambda f: frames.append(f if isinstance(f, str) else f.decode(errors="replace"))))
+                ready(pg); name(pg, n); return pg
             tag = MODE.replace("-", "")[:3] + BROWSER[:1]
             a = new_tab()  # attach keeps the real window size: visibility is checked as the owner sees it
             if BROWSER != "attach": ready(a)
@@ -482,6 +539,17 @@ try:
 
             if MODE in ("normal", "team4", "guards", "idle", "swkill", "reload", "samesession-replay", "companion-restart", "ext-reload", "worker-stall"):
                 b = opponent_page(f"s2oB{tag}"); bt = challenge(a, b, NA, f"s2oB{tag}", TEAM_B, "b1")
+                if args.spectator_probe:
+                    frames = []; s = opponent_page(f"s2oS{tag}", frames)
+                    s.evaluate("r => app.send('/join ' + r)", bt.room)
+                    for _ in range(30):
+                        verdict, line = join_verdict(frames, bt.room)
+                        if verdict != "no answer": break
+                        s.wait_for_timeout(500)
+                    s.screenshot(path=str(OUT / "spectator-probe.png"))
+                    say(f"spectator probe: s2oS{tag} /join {bt.room}: {verdict} {line}")
+                    if verdict != "refused": fails.append(f"spectator probe: {verdict} {line}")
+                    s.context.close()
                 def before(bt, q):
                     if bt.step != 3 or getattr(bt, "_hooked", False): return
                     bt._hooked = True

@@ -1,6 +1,15 @@
+import { Dex } from "../battle-agent/nativeSimulator.js";
 import { calculate, Generations, Pokemon, toID } from "@smogon/calc";
 import type { ImmediateDamageAssessment, PokemonSnapshot } from "../types.js";
 import { speedStageMultiplier } from "./speed.js";
+
+/** A cosmetic forme (Gastrodon-East, Vivillon-Icy Snow, Minior-Violet...) is a colour only: its base species in every
+ * mechanic and in the ladder's usage stats. The calculator has no entry for one; Showdown's own dex (which writes the
+ * details) says which formes are cosmetic. Every other forme is unchanged. */
+export function mechanicsSpecies(name: string) {
+  const species = Dex.species.get(name);
+  return species.isCosmeticForme ? species.baseSpecies : name;
+}
 
 /** The calculator clones inputs (and some child attackers). Keep captured
  * stats and HP through those clones instead of reconstructing a guessed set. */
@@ -10,7 +19,7 @@ export class BattlePokemon extends Pokemon {
   constructor(...[gen, name, options = {}]: ConstructorParameters<typeof Pokemon>) {
     // Private requests use IDs; calculator mechanics compare display names.
     const data = typeof gen === "number" ? Generations.get(gen) : gen;
-    super(data, name, { ...options,
+    super(data, mechanicsSpecies(name), { ...options,
       ...(options.ability ? { ability: data.abilities.get(toID(options.ability))?.name ?? options.ability } : {}),
       ...(options.item ? { item: data.items.get(toID(options.item))?.name ?? options.item } : {})
     });

@@ -1,6 +1,7 @@
 import { Dex } from "@pkmn/dex";
 import { battlePosteriorItems, choiceScarfImplied, stintRepeat } from "../mechanics/liveLikelyItems.js";
 import { buildDamagePreview, MOVE_TYPE_IMMUNITY_ABILITY_LABELS } from "../prompting/damageNotes.js";
+import { entryGrounding } from "../mechanics/switchEntry.js";
 import { ownAnswerTo, type OwnAnswer } from "../history/opponentIntelStore.js";
 import type { BattleSnapshot, DamageAssumptionBand, LegalAction, LocalIntelSnapshot, PokemonSnapshot, ThreatPreview, ThreatTargetPreview } from "../types.js";
 import type { DecisionEnvelope } from "./battleAgent.js";
@@ -242,12 +243,21 @@ export function computeTacticalGuards(envelope: DecisionEnvelope): GuardReport {
   const revealed = ((intel.opponents ?? []).find((entry) => entry.instanceId === them.instanceId)?.revealedMoves ?? []).map(norm);
   const illusionPossible = (snapshot.opponentSide.team ?? []).some((entry) => /^zoroark/i.test(entry.species ?? "") && !entry.fainted && entry.instanceId !== them.instanceId);
   const canRemove = HAZARD_REMOVERS.has(norm(them.species)) && !(revealed.length >= 4 && !revealed.some((move) => REMOVAL_MOVES.includes(move)));
+  // A grounded Poison-type switching in absorbs Toxic Spikes before our move (grounded as far as known).
+  const absorber = () => (snapshot.opponentSide.team ?? []).find((mon) => {
+    if (mon.fainted || mon.active || mon.instanceId === them.instanceId) return false;
+    const entry = entryGrounding(snapshot, mon);
+    return entry.grounded && entry.types.includes("Poison");
+  });
   for (const action of moves) {
     const hazard = norm(action.moveName), max = HAZARD_MAX[hazard];
     if (!max || !theirHazards || theirHazards.filter((entry) => entry === hazard).length < max) continue;
-    const certain = !canRemove && !illusionPossible;
+    const absorbable = hazard === "toxicspikes" ? absorber() : undefined;
+    const certain = !canRemove && !illusionPossible && !absorbable;
+    const unless = [canRemove || illusionPossible ? `${themName} removes it` : null, absorbable ? `${name(absorbable)} switches in and absorbs it` : null]
+      .filter(Boolean).join(" or ");
     guards.push({ kind: "hazard_maxed", severity: certain ? "red" : "amber", actionIds: [action.id],
-      message: `${action.moveName} is already up${max > 1 ? ` (${max} layers)` : ""}; it ${certain ? `fails: ${themName} cannot remove hazards` : `only works if ${themName} removes it first`}.`,
+      message: `${action.moveName} is already up${max > 1 ? ` (${max} layers)` : ""}; it ${certain ? `fails: ${themName} cannot remove hazards` : `only works if ${unless} first`}.`,
       short: fitShort(certain ? `${action.moveName} already up: fails` : `${action.moveName} already up`, "Already up") });
   }
 
@@ -378,7 +388,7 @@ export function computeTacticalGuards(envelope: DecisionEnvelope): GuardReport {
     const hpBefore = [...facts].reverse().find((fact) => fact.turn < start && ofThem(fact) && ["switch", "drag", "-damage", "-heal", "-sethp"].includes(fact.kind));
     const before = hpPercentOf(hpBefore?.args[hpBefore.kind === "switch" || hpBefore.kind === "drag" ? 2 : 1]);
     const worse = facts.some((fact) => fact.turn >= start && ((ofThem(fact) && ["-status", "-unboost"].includes(fact.kind))
-      || (fact.kind === "-sidestart" && String(fact.args[0] ?? "").startsWith(theirSide))));
+      || (fact.kind === "-sidestart" && String(fact.args[0] ?? "").startsWith(theirSide)) || fact.kind === "-swapsideconditions"));
     if (before === null || worse || (oppHp! < before - 1)) continue;
     const nth = ordinal(streak + 1);
     guards.push({ kind: "no_progress", severity: "amber", actionIds: moves.filter((action) => action.moveName === moveName).map((action) => action.id),

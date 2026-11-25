@@ -1,4 +1,4 @@
-"""Prospective roster reward and official terminal outcomes, without model execution."""
+"""Roster/terminal provenance and official terminal outcomes, without model execution."""
 import copy
 import importlib.util
 import json
@@ -8,6 +8,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+import gate_inputs
 
 from poke_env.environment import Pokemon, Status
 from batch_server import Session, terminal_result
@@ -26,10 +28,20 @@ api = source_module("prospective_interface", "vendor/metamon/metamon/interface.p
 decoder = source_module("prospective_decoder", "vendor/metamon/metamon/env/metamon_battle.py")
 
 
+def setUpModule():
+    # The fork's metamon.baselines builds GenData(gen) itself and refuses one poke_env already built (GenData.from_gen),
+    # so it must load before any poke_env object, as the worker loads Kakuna before it plays. Without the data it cannot load.
+    if gate_inputs.data_present():import metamon.rl.pretrained  # noqa: F401
+
+
 class OutcomeContract(unittest.TestCase):
-    def test_kakuna_collection_and_training_share_roster_reward(self):
+    @gate_inputs.needs_data
+    def test_the_fork_serves_one_reward_and_retires_roster(self):
+        # Collection, training and the advisor all feed Kakuna the upstream AggressiveShapedReward ().
         from metamon.rl.pretrained import Kakuna
-        self.assertEqual(type(Kakuna().reward_function).__name__,"RosterShapedReward")
+        self.assertEqual(type(Kakuna().reward_function).__name__,"AggressiveShapedReward")
+        self.assertFalse(hasattr(api,"RosterShapedReward"))
+        with self.assertRaisesRegex(ValueError,"Unknown reward function"):api.get_reward_function("RosterShapedReward")
 
     def test_native_step_retains_accepted_index_draw_and_censored_terminal(self):
         import lz4.frame
@@ -81,25 +93,26 @@ class OutcomeContract(unittest.TestCase):
         battle.reviving = True;menu = api.UniversalState.from_Battle(battle)
         self.assertEqual((len(before.available_switches),len(menu.available_switches)),(4,1))
         self.assertEqual(api.AggressiveShapedReward()(before,menu),-2.)
-        self.assertEqual(api.RosterShapedReward()(before,menu),0.)
+        self.assertEqual((before.player_remaining,menu.player_remaining),(5,5))
         restored = api.UniversalState.from_dict(copy.deepcopy(menu.to_dict()))
         self.assertEqual((restored.player_remaining,restored.opponents_remaining),(5,6))
         self.assertIs(restored.battle_complete,False);self.assertIsNone(restored.terminal_score)
 
-    def test_real_revival_and_faint_are_signed_roster_changes(self):
+    def test_real_revival_and_faint_change_the_stored_roster_count(self):
         battle = self.battle();before = api.UniversalState.from_Battle(battle)
         revived = battle.team["5"];revived._status = None;revived.set_hp_status("50/100")
         after = api.UniversalState.from_Battle(battle)
-        self.assertEqual(api.RosterShapedReward()(before,after),2.)
         battle.team["4"].set_hp_status("0 fnt")
-        self.assertEqual(api.RosterShapedReward()(after,api.UniversalState.from_Battle(battle)),-2.)
+        fainted = api.UniversalState.from_Battle(battle)
+        self.assertEqual([s.player_remaining for s in (before,after,fainted)],[5,6,5])
 
     def test_official_draw_is_half_credit_and_never_a_loss(self):
         battle = self.battle();before = api.UniversalState.from_Battle(battle)
         battle.finished=True;battle.won=False;battle.lost=False
         after=api.UniversalState.from_Battle(battle)
         self.assertEqual(terminal_result(battle,True),("DRAW",.5))
-        self.assertEqual(api.RosterShapedReward()(before,after),100.)
+        self.assertEqual(api.state_outcome(vars(after)),("DRAW",.5))
+        self.assertEqual(api.AggressiveShapedReward()(before,after),0.)  # the served reward gives a draw no bonus
         fake=SimpleNamespace(_mm_battle=SimpleNamespace(winner=decoder.Winner.TIE),won=False)
         self.assertFalse(decoder.MetamonBackendBattle.lost.fget(fake))
 
@@ -115,9 +128,9 @@ class OutcomeContract(unittest.TestCase):
         for key in ("player_remaining","battle_complete","terminal_score"):data.pop(key)
         legacy=api.UniversalState.from_dict(data)
         self.assertIsNone(legacy.player_remaining)
-        with self.assertRaises(ValueError):api.RosterShapedReward()(legacy,before)
+        with self.assertRaisesRegex(ValueError,"Explicit outcome flags required"):api.state_outcome(vars(legacy))
         bad=copy.deepcopy(before);bad.battle_complete=True;bad.battle_won=True;bad.terminal_score=True
-        with self.assertRaises(ValueError):api.RosterShapedReward()(before,bad)
+        with self.assertRaisesRegex(ValueError,"disagrees"):api.state_outcome(vars(bad))
 
     def test_session_writes_draw_and_incomplete_without_loss_labels(self):
         import lz4.frame

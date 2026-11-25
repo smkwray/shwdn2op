@@ -241,7 +241,7 @@ def main():
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     for path in (args.weights, args.output):
-        if path is not None and not path.resolve().is_relative_to(OUT):
+        if path is not None and not path.resolve().is_relative_to(OUT.resolve()):  # tmp/ may be a link
             parser.error("All outputs/converted weights must stay under tmp/metamon-port")
     if args.command == "compare":
         if len(args.files) != 2:

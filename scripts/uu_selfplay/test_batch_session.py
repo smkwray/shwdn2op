@@ -11,6 +11,7 @@ import random
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+import unittest
 import zipfile
 
 import torch
@@ -74,11 +75,11 @@ def trapped_replay(worker,base,fixture):
         return {"attempts":index,"acceptedNeuralCommits":accepted,"forwards":len(forwards),"retries":session.retries}
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--fixture",type=Path,required=True)
     p.add_argument("--trapped-fixture",type=Path)
-    a = p.parse_args()
+    a = p.parse_args(argv)
     from metamon.rl.pretrained import Kakuna
     from metamon.rl.metamon_to_amago import MetamonDiscrete
     from poke_env.player import Player
@@ -100,7 +101,7 @@ def main():
     worker = worker_module()
     base = SimpleNamespace(model=Kakuna(),experiment=SimpleNamespace(DEVICE=torch.device("cpu"),caster=contextlib.nullcontext),
                            policy=SimpleNamespace(traj_encoder=SimpleNamespace(init_hidden_state=lambda *_:None),
-                                                  actor=SimpleNamespace(policy_dist=distribution)))
+                                                  actor=SimpleNamespace(policy_dist=distribution,out=torch.nn.Identity())))
     constructor = Batcher(base)
     distribution(logits)
     assert torch.equal(constructor.logits,logits)
@@ -139,6 +140,14 @@ def main():
         print(json.dumps({"pass":True,"messages":serial,"forwards":len(forwards),"acceptedNeuralCommits":len(session.actions),
                           "unfinishedReplayQuarantined":True,"nativePreviewParity":True,"temperatureGroups":temperatures}))
     if a.trapped_fixture:print(json.dumps({"trappedReplay":trapped_replay(worker,base,a.trapped_fixture)}))
+
+
+class FixtureSession(unittest.TestCase):
+    """The test gate's entry (run_tests.py --fixture FILE --metamon-data DIR); builders keep running main() as a script."""
+    def test_protocol_decoder_and_accepted_commits_on_the_fixture(self):
+        import gate_inputs
+        gate_inputs.require(data=True,fixture=True)
+        main(["--fixture",gate_inputs.FIXTURE])
 
 
 if __name__ == "__main__":

@@ -902,7 +902,7 @@ class Kakuna(PretrainedModel):
             default_checkpoint=34,
             action_space=get_action_space("DefaultActionSpace"),
             observation_space=get_observation_space("OpponentMoveObservationSpace"),
-            reward_function=get_reward_function("RosterShapedReward"),
+            reward_function=get_reward_function("AggressiveShapedReward"),
             tokenizer=get_tokenizer("DefaultObservationSpace-v1"),
             battle_backend="metamon",
             gin_overrides={

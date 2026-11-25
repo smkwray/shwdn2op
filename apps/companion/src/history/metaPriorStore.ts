@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { Dex } from "@pkmn/dex";
 import { Generations, toID } from "@pkmn/data";
 import { z } from "zod";
+import { mechanicsSpecies } from "../mechanics/calcPokemon.js";
 
 const gen = new Generations(Dex as any).get(9);
 /** Spreads kept per species: the most common, enough for the modal attacking spread. */
@@ -136,7 +137,7 @@ export function parseMetaMovePrior(raw: Uint8Array, declaredSource: unknown): Me
  * records it under the forme it starts in. Without this a Disguise break dropped Mimikyu's priors (Shadow Sneak). */
 export function priorSpeciesId(species: string) {
   const forme = gen.species.get(species);
-  return toID(typeof forme?.battleOnly === "string" ? forme.battleOnly : species);
+  return toID(typeof forme?.battleOnly === "string" ? forme.battleOnly : mechanicsSpecies(species));
 }
 
 /** Existing 0.45 admission heuristic; never interpreted as action probability/confidence. */

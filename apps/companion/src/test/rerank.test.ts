@@ -106,6 +106,34 @@ test("a hazard already up against a non-remover gets no mass; a possible remover
   assert.ok(!computeTacticalGuards(unknown).guards.some((guard) => guard.kind === "hazard_maxed"), "side conditions unknown: no claim");
 });
 
+// Matters: a grounded Poison-type that switches in absorbs Toxic Spikes before our move, so maxed Toxic Spikes can work again.
+// While the opponent has one on the bench the guard is only a warning; an airborne, fainted or no-longer-Poison one absorbs
+// nothing, and absorption never applies to other hazards.
+test("maxed Toxic Spikes is only a warning while a grounded Poison-type can switch in and absorb them", () => {
+  const spikes = (bench: Record<string, unknown>[], hazard = "Toxic Spikes") => {
+    const e = scizorVsMetagross({ relation: "faster" });
+    Object.assign(e.semantic.localIntel.speedPreview, { effectiveRange: { min: 150, max: 200 } });
+    e.semantic.snapshot.legalActions[2] = { ...e.semantic.snapshot.legalActions[2], label: hazard, moveName: hazard };
+    e.semantic.snapshot.opponentSide.active.species = "Gligar";
+    e.semantic.snapshot.field.opponentSideConditions = hazard === "Toxic Spikes" ? ["Toxic Spikes", "Toxic Spikes"] : [hazard];
+    e.semantic.snapshot.opponentSide.team = [e.semantic.snapshot.opponentSide.active, ...bench.map((mon, i) => ({ instanceId: `p2:${i + 4}`, hpPercent: 100,
+      fainted: false, active: false, item: null, removedItem: null, ability: null, teraType: null, terastallized: false, types: [], ...mon }))];
+    return computeTacticalGuards(e).guards.find((guard) => guard.kind === "hazard_maxed")!;
+  };
+  const clodsire = { species: "Clodsire", types: ["Poison", "Ground"] };
+  const absorbed = spikes([clodsire]);
+  assert.equal(absorbed.severity, "amber");
+  assert.match(absorbed.message, /Clodsire/);
+  assert.equal(spikes([]).severity, "red", "no Poison-type: fails");
+  assert.equal(spikes([{ ...clodsire, fainted: true, hpPercent: 0 }]).severity, "red", "a fainted Poison-type cannot switch in");
+  assert.equal(spikes([{ ...clodsire, item: "Air Balloon" }]).severity, "red", "Air Balloon keeps it off the ground");
+  assert.equal(spikes([{ ...clodsire, terastallized: true, teraType: "Water" }]).severity, "red", "Tera Water is no longer Poison");
+  assert.equal(spikes([{ species: "Crobat", types: ["Poison", "Flying"] }]).severity, "red", "a Flying type is not grounded");
+  assert.equal(spikes([{ species: "Weezing", types: ["Poison"], ability: "Levitate" }]).severity, "red", "Levitate is not grounded");
+  assert.equal(spikes([{ species: "Weezing", types: ["Poison"] }]).severity, "amber", "an unrevealed ability may be Neutralizing Gas");
+  assert.equal(spikes([clodsire], "Stealth Rock").severity, "red", "Poison-types absorb only Toxic Spikes");
+});
+
 // Matters: exact facts may re-rank, probabilistic ones only warn. Turn 19 had an overlapping Speed range (implied
 // Scarf, 354-486 vs 459): that is a warning, never a penalty; nor is an unrevealed move, an inaccurate move, Trick Room,
 // a possible Choice lock into a different move, or a full-HP Focus Sash.

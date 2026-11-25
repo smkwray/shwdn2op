@@ -390,6 +390,8 @@ test("a recovery move repeated against the same opponent with no progress is fla
     assert.equal(kind(await guardsOf(board(1), entry.ladder), "no_progress").length, 0, "a second use is not yet a loop");
     const status: Fact = { id: "s", kind: "-status", turn: 29, subject: { side: "p2", appearanceId: them.appearanceId }, args: [`p2a: ${them.species}`, "brn"] };
     assert.equal(kind(await guardsOf(board(3, [status]), entry.ladder), "no_progress").length, 0, "a status on the opponent is progress");
+    const court: Fact = { id: "c", kind: "-swapsideconditions", turn: 29, subject: {}, args: [] };
+    assert.equal(kind(await guardsOf(board(3, [court]), entry.ladder), "no_progress").length, 0, "Court Change may have moved hazards onto the opponent");
     const fresh = board(3); fresh.canonicalEvidence!.facts[0]!.turn = 28;
     assert.equal(kind(await guardsOf(fresh, entry.ladder), "no_progress").length, 0, "a different opponent is a different board");
   }

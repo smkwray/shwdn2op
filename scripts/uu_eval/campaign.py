@@ -1,5 +1,6 @@
 """Single-controller campaign reservations; a reservation never authorizes panel access."""
 import argparse
+from contextlib import contextmanager
 from fractions import Fraction
 import hashlib
 import json
@@ -46,28 +47,49 @@ def model_weights(path):
                 tensors=len(state), method='uu-model-tensors@1')
 
 
+# Closed set: a new rule needs its own name here; the E3 log-mean rule keeps only its legacy manifest form, so no
+# second spelling of one policy can obtain a fresh identity.
+MIXTURE_RULES = {'equal-weight-arithmetic-probability-mean@1'}
+
+
 def policy_identity(kind, path, expected_sha):
-    """Cover checkpoints and the registered three-member equal-probability ensemble."""
+    """Cover checkpoints and fixed equal-weight member ensembles.
+
+    A JSON list of three members is the registered E3 rule (`ensemble.combine`: equal-weight log-mean). An object
+    {"schema": "uu-policy-mixture@1", "combination": RULE, "members": [...]} binds its combination rule. Equal weights
+    make member order irrelevant, so both identities hash sorted member tensor identities; reordering cannot reset use.
+    """
     if kind not in ('checkpoint', 'ensemble') or sha(path) != checksum(expected_sha):
         raise ValueError('Declared policy kind and matching artifact required')
     if kind == 'checkpoint':
         return model_weights(path)
-    members = json.loads(Path(path).read_bytes())
-    if (not isinstance(members, list) or len(members) != 3 or any(
+    manifest = json.loads(Path(path).read_bytes())
+    if isinstance(manifest, list):
+        members, count, method, rule = manifest, {3}, 'uu-equal-probability-ensemble@1', None
+    elif (isinstance(manifest, dict) and set(manifest) == {'schema', 'combination', 'members'}
+            and manifest['schema'] == 'uu-policy-mixture@1' and manifest['combination'] in MIXTURE_RULES
+            and isinstance(manifest['members'], list)):
+        members, method, rule = manifest['members'], 'uu-policy-mixture@1', manifest['combination']
+        count = range(2, len(manifest['members']) + 1)
+    else:
+        raise ValueError('Registered ensemble manifest with a known combination rule required')
+    if (len(members) not in count or any(
             not isinstance(r, dict) or set(r) != {'name', 'path', 'epoch', 'sha256'}
             or type(r['epoch']) is not int or r['epoch'] < 0 for r in members)):
-        raise ValueError('Registered three-member checkpoint ensemble required')
+        raise ValueError('Registered checkpoint ensemble members required')
     identities = [model_weights(row['path']) for row in members]
     if any(identity['checkpointSha256'] != checksum(row['sha256'])
            for identity, row in zip(identities, members)):
         raise ValueError('Ensemble member artifact drift')
-    weights = [identity['modelWeightsSha256'] for identity in identities]
-    if len(set(weights)) != 3 or sha(path) != expected_sha:
-        raise ValueError('Three distinct tensor identities and unchanged manifest required')
-    digest = hashlib.sha256(b'uu-equal-probability-ensemble@1\0' +
-                            json.dumps(weights, separators=(',', ':')).encode()).hexdigest()
-    return dict(checkpointSha256=expected_sha, modelWeightsSha256=digest,
-                members=identities, method='uu-equal-probability-ensemble@1')
+    weights = sorted(identity['modelWeightsSha256'] for identity in identities)
+    if len(set(weights)) != len(weights) or sha(path) != expected_sha:
+        raise ValueError('Ensemble needs distinct tensor identities and an unchanged manifest')
+    # The legacy preimage is unchanged; E3's recorded members were already in sorted order.
+    preimage = weights if rule is None else [rule, weights]
+    digest = hashlib.sha256(method.encode() + b'\0' +
+                            json.dumps(preimage, separators=(',', ':')).encode()).hexdigest()
+    return dict(checkpointSha256=expected_sha, modelWeightsSha256=digest, members=identities,
+                method=method, **({} if rule is None else dict(combination=rule)))
 
 
 def checksum(value):
@@ -122,6 +144,56 @@ class Ledger:
             raise ValueError('Explicit stage and complete frozen campaign bindings required')
         for value in bindings.values():
             checksum(value)
+        with self._transaction() as data:
+            rows = data['reservations']
+            uses = [(r['candidateSha256'], r['stage']) for r in rows] + [
+                (r['candidateSha256'], r['stage']) for r in self.history]
+            weights = [(r['bindings']['modelWeights'], r['stage']) for r in rows] + [
+                (r['modelWeightsSha256'], r['stage']) for r in self.history]
+            if (candidate, stage) in uses or (bindings['modelWeights'], stage) in weights:
+                raise ValueError('Canonical candidate stage already reserved; no namespace reset or refund')
+            identities = [(r['candidateSha256'], r['bindings']['modelWeights']) for r in rows]
+            identities += [(r['candidateSha256'], r['modelWeightsSha256']) for r in self.history]
+            if any(file_sha == candidate and model_sha != bindings['modelWeights']
+                   for file_sha, model_sha in identities):
+                raise ValueError('Checkpoint tensor identity changed across reservations')
+            k = 1 + sum(r['stage'] == 'heldout' for r in rows) if stage == 'heldout' else None
+            row = dict(candidateSha256=candidate, stage=stage, bindings=bindings,
+                       attemptIndex=k, alpha=str(alpha(k)) if k else '1/20',
+                       reservedUnix=time.time(), producerSha256=sha(__file__),
+                       disposition='RESERVED_ONLY_NOT_PANEL_ACCESS_AUTHORIZATION', events=[])
+            rows.append(row)
+        return row
+
+    def record(self, stage, candidate, event, evidence):
+        """Seal exposure before panel access, then one outcome; never reopen or refund.
+
+        Evidence is an immutable receipt digest supplied by the qualified controller.
+        This component records provenance, not panel authorization or a strength verdict.
+        """
+        self.require_qualification()
+        checksum(candidate); checksum(evidence)
+        if stage not in ('dev', 'heldout') or event not in (
+                'exposed', 'completed', 'failed', 'censored', 'withdrawn'):
+            raise ValueError('Explicit campaign stage and event required')
+        with self._transaction() as data:
+            matches = [r for r in data['reservations']
+                       if (r['candidateSha256'], r['stage']) == (candidate, stage)]
+            if len(matches) != 1:
+                raise ValueError('Exact prior reservation required')
+            events = matches[0]['events']
+            if events and (events[-1]['event'] != 'exposed' or event == 'exposed'):
+                raise ValueError('Exposure or outcome already recorded; no retry or replacement')
+            if not events and event not in ('exposed', 'withdrawn'):
+                raise ValueError('Exposure must be recorded before an outcome')
+            row = dict(event=event, evidenceSha256=evidence, recordedUnix=time.time())
+            events.append(row)
+        return row
+
+    @contextmanager
+    def _transaction(self):
+        """One lock and atomic snapshot for reservations, exposure and outcomes."""
+        self.require_qualification()
         # The canonical writer is POSIX-bound. Remote hosts never write this ledger.
         import fcntl
         self.root.mkdir(parents=True, exist_ok=True)
@@ -141,6 +213,15 @@ class Ledger:
                     raise ValueError('Canonical history malformed; no reset or repair by this writer')
                 for value in prior['bindings'].values():
                     checksum(value)
+                events = prior['events']
+                if (not isinstance(events, list) or len(events) > 2 or any(
+                        set(e) != {'event', 'evidenceSha256', 'recordedUnix'} for e in events)
+                        or (events and events[0]['event'] not in ('exposed', 'withdrawn'))
+                        or (len(events) == 2 and (events[0]['event'] != 'exposed'
+                            or events[1]['event'] not in ('completed', 'failed', 'censored', 'withdrawn')))):
+                    raise ValueError('Canonical exposure history malformed; no reset or repair')
+                for event in events:
+                    checksum(event['evidenceSha256'])
                 if prior['stage'] == 'dev' and (prior['attemptIndex'] is not None or prior['alpha'] != '1/20'):
                     raise ValueError('Canonical history malformed; no reset or repair by this writer')
             uses = [(r['candidateSha256'], r['stage']) for r in rows]
@@ -150,23 +231,7 @@ class Ledger:
                     r['attemptIndex'] != i or r['alpha'] != str(alpha(i))
                     for i, r in enumerate(heldout, 1)):
                 raise ValueError('Canonical history malformed; no reset or repair by this writer')
-            historical = [(r['candidateSha256'], r['stage']) for r in self.history]
-            historical_weights = [(r['modelWeightsSha256'], r['stage']) for r in self.history]
-            if ((candidate, stage) in uses or (candidate, stage) in historical
-                    or (bindings['modelWeights'], stage) in weights
-                    or (bindings['modelWeights'], stage) in historical_weights):
-                raise ValueError('Canonical candidate stage already reserved; no namespace reset or refund')
-            identities = [(r['candidateSha256'], r['bindings']['modelWeights']) for r in rows]
-            identities += [(r['candidateSha256'], r['modelWeightsSha256']) for r in self.history]
-            if any(file_sha == candidate and model_sha != bindings['modelWeights']
-                   for file_sha, model_sha in identities):
-                raise ValueError('Checkpoint tensor identity changed across reservations')
-            k = len(heldout) + 1 if stage == 'heldout' else None
-            row = dict(candidateSha256=candidate, stage=stage, bindings=bindings,
-                       attemptIndex=k, alpha=str(alpha(k)) if k else '1/20',
-                       reservedUnix=time.time(), producerSha256=sha(__file__),
-                       disposition='RESERVED_ONLY_NOT_PANEL_ACCESS_AUTHORIZATION')
-            rows.append(row)
+            yield data
             # One atomic snapshot contains both global alpha allocation and candidate use.
             with tempfile.NamedTemporaryFile(mode='w', dir=self.root, delete=False) as stream:
                 json.dump(data, stream, sort_keys=True, indent=2, allow_nan=False)
@@ -177,23 +242,31 @@ class Ledger:
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            return row
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stage', choices=['dev', 'heldout'], required=True)
     parser.add_argument('--candidate-sha256', required=True)
-    parser.add_argument('--bindings', type=Path, required=True)
+    parser.add_argument('--bindings', type=Path)
+    parser.add_argument('--record', choices=['exposed', 'completed', 'failed', 'censored', 'withdrawn'])
+    parser.add_argument('--evidence-sha256')
     args = parser.parse_args()
     rule = json.loads((PROJECT / 'do/certification/campaign-rule.json').read_bytes())
     root = PROJECT / rule['canonicalLedger']['path']
-    if not root.resolve().is_relative_to(PROJECT / 'do/certification'):
+    if not root.resolve().is_relative_to((PROJECT / 'do/certification').resolve()):
         raise ValueError('Canonical private campaign directory required')
     ledger = Ledger(root, rule)
     ledger.require_qualification()  # Refuse before reading any supplied panel bindings.
-    print(json.dumps(ledger.reserve(args.stage, args.candidate_sha256,
-                                    json.loads(args.bindings.read_bytes())), indent=2))
+    if args.record:
+        if args.bindings is not None:
+            parser.error('--bindings applies only to reservations')
+        row = ledger.record(args.stage, args.candidate_sha256, args.record, args.evidence_sha256)
+    else:
+        if args.bindings is None or args.evidence_sha256 is not None:
+            parser.error('Reservations require --bindings and no --evidence-sha256')
+        row = ledger.reserve(args.stage, args.candidate_sha256, json.loads(args.bindings.read_bytes()))
+    print(json.dumps(row, indent=2))
 
 
 if __name__ == '__main__':

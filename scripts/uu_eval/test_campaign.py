@@ -1,12 +1,16 @@
 """Campaign writer qualification uses synthetic hashes and never opens real panels."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from fractions import Fraction
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
+from unittest.mock import patch
 
 from campaign import BINDINGS, Ledger, alpha, sha
 import campaign
@@ -156,6 +160,78 @@ class Reservations(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'distinct tensor identities'):
             campaign.policy_identity('ensemble',p,sha(p))
 
+    def members(self, prefix, count, values=None):
+        import torch
+        rows=[]
+        for i in range(count):
+            p=Path(self.temp.name)/f'{prefix}-{i}.pt'
+            torch.save({'actor':torch.tensor([float(i if values is None else values[i])])},p)
+            rows.append(dict(name=f'{prefix}-{i}',path=str(p),epoch=i,sha256=sha(p)))
+        return rows
+
+    def manifest(self, name, body):
+        p=Path(self.temp.name)/name;p.write_text(json.dumps(body));return p
+
+    def identity(self, path):
+        return campaign.policy_identity('ensemble',path,sha(path))
+
+    @unittest.skipUnless(TORCH, 'needs torch')
+    def test_mixture_identity_survives_reorder_rename_and_reserialization_but_binds_rule(self):
+        # A two-member arithmetic mixture is one policy however its manifest is spelled; spelling must not reset use.
+        rule='equal-weight-arithmetic-probability-mean@1'
+        mix=lambda rows:dict(schema='uu-policy-mixture@1',combination=rule,members=rows)
+        first=self.members('a',2);second=self.members('b',2)  # same tensors, new files and names
+        one=self.identity(self.manifest('one.json',mix(first)))
+        two=self.identity(self.manifest('two.json',mix(second[::-1])))
+        self.assertNotEqual(one['checkpointSha256'],two['checkpointSha256'])
+        self.assertEqual(one['modelWeightsSha256'],two['modelWeightsSha256'])
+        self.assertEqual((one['method'],one['combination']),('uu-policy-mixture@1',rule))
+        bindings={**self.bindings,'modelWeights':one['modelWeightsSha256']}
+        self.ledger().reserve('dev',one['checkpointSha256'],bindings)
+        with self.assertRaisesRegex(ValueError,'already reserved'):
+            self.ledger().reserve('dev',two['checkpointSha256'],bindings)
+        # The rule is part of the policy: the same three members under E3's log-mean and the arithmetic mean differ.
+        three=self.members('c',3)
+        legacy=self.identity(self.manifest('legacy.json',three))
+        arithmetic=self.identity(self.manifest('arith.json',mix(three)))
+        self.assertNotEqual(legacy['modelWeightsSha256'],arithmetic['modelWeightsSha256'])
+        # Different member values are a different policy.
+        changed=self.identity(self.manifest('changed.json',mix(self.members('d',2,[0,5]))))
+        self.assertNotEqual(changed['modelWeightsSha256'],one['modelWeightsSha256'])
+        refused={'unknown or E3 rule in the new form':dict(mix(first),combination='equal-weight-log-mean@1'),
+                 'one member':mix(first[:1]),'duplicate member':mix([first[0],second[0]]),
+                 'two-member legacy list':first,'extra key':dict(mix(first),weights=[.5,.5]),
+                 'unknown schema':dict(mix(first),schema='uu-policy-mixture@2')}
+        for label,body in refused.items():
+            with self.subTest(label),self.assertRaises(ValueError):
+                self.identity(self.manifest(label.replace(' ','-')+'.json',body))
+
+    @unittest.skipUnless(TORCH, 'needs torch')
+    def test_legacy_e3_identity_keeps_its_digest_and_reordering_cannot_reset_use(self):
+        rows=self.members('e',3)
+        original=self.identity(self.manifest('e3.json',rows))
+        weights=sorted(m['modelWeightsSha256'] for m in original['members'])
+        expected=hashlib.sha256(b'uu-equal-probability-ensemble@1\0'+json.dumps(weights,separators=(',',':')).encode())
+        self.assertEqual(original['modelWeightsSha256'],expected.hexdigest())
+        reordered=self.identity(self.manifest('e3-reordered.json',[rows[2],rows[0],rows[1]]))
+        self.assertEqual(reordered['modelWeightsSha256'],original['modelWeightsSha256'])
+        bindings={**self.bindings,'modelWeights':original['modelWeightsSha256']}
+        self.ledger().reserve('heldout',original['checkpointSha256'],bindings)
+        with self.assertRaisesRegex(ValueError,'already reserved'):
+            self.ledger().reserve('heldout',reordered['checkpointSha256'],bindings)
+
+    def test_recorded_ensemble_history_matches_the_sorted_legacy_digest(self):
+        # Sorting members must not change any imported identity, or a historical ensemble could be re-reserved.
+        history=campaign.PROJECT/'do/certification/historical-uses-with-tensors.json'  # private; absent publicly
+        if not history.exists():self.skipTest('private history absent')
+        audits=json.loads(history.read_bytes())['modelIdentityCandidateAudits'].values()
+        ensembles=[a for a in audits if 'members' in a]
+        self.assertTrue(ensembles)
+        for audit in ensembles:
+            weights=sorted(m['modelWeightsSha256'] for m in audit['members'])
+            digest=hashlib.sha256(audit['method'].encode()+b'\0'+json.dumps(weights,separators=(',',':')).encode())
+            self.assertEqual(digest.hexdigest(),audit['modelWeightsSha256'])
+
     def test_history_missing_tensor_identity_holds_before_any_write(self):
         self.history.write_text(json.dumps(dict(schema='uu-certification-historical-uses@1',uses=[
             dict(candidateSha256='a'*64,stage='heldout',receiptSha256='3'*64)])))
@@ -171,6 +247,100 @@ class Reservations(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'already reserved'):
             self.ledger().reserve('heldout','b'*64,self.bindings)
         self.assertFalse((self.root/'ledger.json').exists())
+
+    def test_exposure_and_terminal_receipts_are_once_only_and_never_refund(self):
+        for candidate, outcome in zip('abcd', ('completed', 'failed', 'censored', 'withdrawn')):
+            bindings = {**self.bindings, 'modelWeights': candidate*64}
+            reserved = self.ledger().reserve('heldout', candidate*64, bindings)
+            self.ledger().record('heldout', candidate*64, 'exposed', 'e'*64)
+            self.ledger().record('heldout', candidate*64, outcome, 'f'*64)
+            before = (self.root/'ledger.json').read_bytes()
+            for event in ('exposed', 'completed', 'withdrawn'):
+                with self.assertRaisesRegex(ValueError, 'already recorded'):
+                    self.ledger().record('heldout', candidate*64, event, '0'*64)
+            with self.assertRaisesRegex(ValueError, 'already reserved'):
+                self.ledger().reserve('heldout', candidate*64, bindings)
+            self.assertEqual((self.root/'ledger.json').read_bytes(), before)
+            self.assertEqual(reserved['attemptIndex'], 'abcd'.index(candidate)+1)
+        rows = json.loads(before)['reservations']
+        self.assertEqual([r['alpha'] for r in rows], ['1/40', '1/120', '1/240', '1/400'])
+        self.assertTrue(all([e['evidenceSha256'] for e in r['events']] == ['e'*64, 'f'*64] for r in rows))
+
+    def test_unstarted_withdrawal_is_terminal_without_exposure(self):
+        self.ledger().reserve('heldout', 'a'*64, self.bindings)
+        self.ledger().record('heldout', 'a'*64, 'withdrawn', 'e'*64)
+        with self.assertRaisesRegex(ValueError, 'already recorded'):
+            self.ledger().record('heldout', 'a'*64, 'exposed', 'f'*64)
+        row = self.ledger().reserve('heldout', 'b'*64, {**self.bindings, 'modelWeights':'2'*64})
+        self.assertEqual((row['attemptIndex'], row['alpha']), (2, '1/120'))
+
+    def test_no_outcome_before_exposure_and_no_unreserved_or_unqualified_events(self):
+        with self.assertRaisesRegex(ValueError, 'prior reservation'):
+            self.ledger().record('dev', 'a'*64, 'exposed', 'e'*64)
+        self.ledger().reserve('dev', 'a'*64, self.bindings)
+        before = (self.root/'ledger.json').read_bytes()
+        for event in ('completed', 'failed', 'censored'):
+            with self.assertRaisesRegex(ValueError, 'Exposure must be recorded'):
+                self.ledger().record('dev', 'a'*64, event, 'e'*64)
+        with self.assertRaises(ValueError):
+            self.ledger().record('dev', 'a'*64, 'exposed', '')
+        with self.assertRaisesRegex(RuntimeError, 'CAMPAIGN_HOLD'):
+            self.ledger('other').record('dev', 'a'*64, 'exposed', 'e'*64)
+        self.assertEqual((self.root/'ledger.json').read_bytes(), before)
+
+    def test_concurrent_exposure_commits_exactly_once(self):
+        self.ledger().reserve('heldout', 'a'*64, self.bindings)
+        def expose(_):
+            try:
+                self.ledger().record('heldout', 'a'*64, 'exposed', 'e'*64)
+                return True
+            except ValueError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(expose, range(2))), 1)
+        self.assertEqual(len(json.loads((self.root/'ledger.json').read_bytes())['reservations'][0]['events']), 1)
+
+    def test_failed_atomic_exposure_write_keeps_reservation_unexposed(self):
+        self.ledger().reserve('heldout', 'a'*64, self.bindings)
+        path = self.root/'ledger.json'; before = path.read_bytes()
+        with patch.object(Path, 'replace', side_effect=OSError('injected write failure')):
+            with self.assertRaisesRegex(OSError, 'injected write failure'):
+                self.ledger().record('heldout', 'a'*64, 'exposed', 'e'*64)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_corrupt_exposure_history_refuses_new_events_and_reservations(self):
+        self.ledger().reserve('heldout', 'a'*64, self.bindings)
+        path = self.root/'ledger.json'; data = json.loads(path.read_bytes())
+        data['reservations'][0]['events'] = [dict(event='completed', evidenceSha256='e'*64, recordedUnix=1)]
+        path.write_text(json.dumps(data)); before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'exposure history malformed'):
+            self.ledger().record('heldout', 'a'*64, 'exposed', 'e'*64)
+        with self.assertRaisesRegex(ValueError, 'exposure history malformed'):
+            self.ledger().reserve('heldout', 'b'*64, {**self.bindings, 'modelWeights':'2'*64})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_cli_reserves_records_and_refuses_replacement_in_an_isolated_campaign(self):
+        import platform
+        project = self.root.parent/'project'
+        directory = project/'do/certification'; directory.mkdir(parents=True)
+        self.root = directory/'attempts'
+        history = directory/'historical-uses.json'; history.write_bytes(self.history.read_bytes())
+        self.rule['canonicalLedger'].update(path=str(self.root),
+            historicalUses=dict(path=str(history), sha256=sha(history)),
+            singleControllerBinding=hashlib.sha256(platform.node().encode()).hexdigest())
+        (directory/'campaign-rule.json').write_text(json.dumps(self.rule))
+        bindings = project/'bindings.json'; bindings.write_text(json.dumps(self.bindings))
+        def run(*args):
+            with patch.object(campaign, 'PROJECT', project), patch.object(sys, 'argv', [
+                    'campaign.py', '--stage', 'heldout', '--candidate-sha256', 'a'*64, *args]), redirect_stdout(io.StringIO()):
+                campaign.main()
+        run('--bindings', str(bindings))
+        run('--record', 'exposed', '--evidence-sha256', 'e'*64)
+        run('--record', 'failed', '--evidence-sha256', 'f'*64)
+        before = (self.root/'ledger.json').read_bytes()
+        with self.assertRaisesRegex(ValueError, 'already recorded'):
+            run('--record', 'completed', '--evidence-sha256', '0'*64)
+        self.assertEqual((self.root/'ledger.json').read_bytes(), before)
 
 
 if __name__ == '__main__':

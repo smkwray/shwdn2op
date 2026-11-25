@@ -58,12 +58,11 @@ def validate_censored_drain(job, games, events, closed):
             "censoredGames":len(censored), "allSessionsClosed":True}
 
 
-def slots(panel, candidate, baseline, seed, repetitions=1):
-    if panel["schema"]!="uu-progress-panel@1" or panel["certification"] is not False:
-        raise ValueError("Progress panel required")
-    progress = [r["family"] for r in panel["progress"]]
-    forbidden = {r["family"] for r in panel["collection"]}|set(panel["excludedCertificationFamilies"])
-    if len(progress)<3 or len(set(progress))!=len(progress) or set(progress)&forbidden:
+def slot_plan(progress, seed, repetitions=1):
+    """The progress slot rule, shared by every progress screen: for family index i, repeat r and home seat p1/p2 the
+    away family is progress[(i+1+r%(n-1))%n], and the slot's policySeed is the first four sha256 bytes of
+    "SEED:SLOT" (big-endian) shifted right once. Every home arm of a slot plays with this same slot and seed."""
+    if len(progress)<3 or len(set(progress))!=len(progress):
         raise ValueError("Progress family overlap or insufficient families")
     if type(repetitions) is not int or repetitions<1:raise ValueError("Positive repetitions required")
     result = []
@@ -73,11 +72,24 @@ def slots(panel, candidate, baseline, seed, repetitions=1):
             for seat in ("p1","p2"):
                 slot = f"r{repeat}-f{index}-{seat}"
                 policy_seed = int.from_bytes(hashlib.sha256(f"{seed}:{slot}".encode()).digest()[:4],"big")>>1
-                for arm,model in (("B0",baseline),("B1",candidate)):
-                    result.append({"id":f"{slot}-{arm}","slot":slot,"arm":arm,"home":seat,
-                        "family":family,"policySeed":policy_seed,
-                        "families":{seat:family,"p2" if seat=="p1" else "p1":away},
-                        "models":{seat:model,"p2" if seat=="p1" else "p1":baseline}})
+                result.append({"slot":slot,"home":seat,"family":family,"policySeed":policy_seed,
+                               "families":{seat:family,"p2" if seat=="p1" else "p1":away}})
+    return result
+
+
+def slots(panel, candidate, baseline, seed, repetitions=1):
+    if panel["schema"]!="uu-progress-panel@1" or panel["certification"] is not False:
+        raise ValueError("Progress panel required")
+    progress = [r["family"] for r in panel["progress"]]
+    forbidden = {r["family"] for r in panel["collection"]}|set(panel["excludedCertificationFamilies"])
+    if set(progress)&forbidden:raise ValueError("Progress family overlap or insufficient families")
+    result = []
+    for row in slot_plan(progress, seed, repetitions):
+        seat, slot = row["home"], row["slot"]
+        for arm,model in (("B0",baseline),("B1",candidate)):
+            result.append({"id":f"{slot}-{arm}","slot":slot,"arm":arm,"home":seat,
+                "family":row["family"],"policySeed":row["policySeed"],"families":row["families"],
+                "models":{seat:model,"p2" if seat=="p1" else "p1":baseline}})
     return result
 
 

@@ -18,7 +18,7 @@ import sys
 from export_candidate import BASE_SHA, check_format, digest
 
 WORKER = Path(__file__).resolve().parents[1] / "metamon-worker.py"
-WORKER_SHA = "917558eddf56e58dd1cd05332974df11d937549542fc4bc3674c8323d05ab5e9"
+WORKER_SHA = json.loads((WORKER.parent / "uu_selfplay/source-pins.json").read_text())["worker"]["sha256"]  # the one worker pin
 
 
 def policy_members(path, base):
@@ -68,6 +68,32 @@ def validate_members(members, base):
             member["members"] = validate_members(declarations, base)
         elif member.get("kind") not in (None,"checkpoint"):
             raise ValueError("Unknown policy kind")
+        elif member.get("actorResidual") is not None:
+            from actor_residual import load, policy_id as residual_id
+            spec = member["actorResidual"]
+            load(spec["path"], spec["sha256"])
+            if (identity!=residual_id(spec["sha256"]) or member.get("logitOffsets") is not None or member.get("observationAlias") is not None
+                    or member["sha256"]!=BASE_SHA or member["epoch"]!=34 or member.get("sampler")):
+                raise ValueError("The actor residual is e34 weights plus a hash-bound residual under its own identity")
+        elif member.get("actorEnsemble") is not None:
+            from actor_ensemble import check_members, policy_id as ensemble_id
+            spec = member["actorEnsemble"]
+            if (not isinstance(spec,dict) or set(spec)!={"members"} or identity!=ensemble_id(check_members(spec["members"]))
+                    or member.get("logitOffsets") is not None or member.get("observationAlias") is not None
+                    or member.get("actorResidual") is not None or member["sha256"]!=BASE_SHA or member["epoch"]!=34
+                    or member.get("sampler")):
+                raise ValueError("The actor ensemble runs on the e34 worker under its own identity")
+            validate_members(spec["members"], base)  # every component: canonical export receipt and exact hash
+        elif member.get("logitOffsets") is not None:
+            from switch_tera_offsets import check_offsets, policy_id
+            if (identity!=policy_id(*check_offsets(member["logitOffsets"])) or member.get("observationAlias") is not None
+                    or member["sha256"]!=BASE_SHA or member["epoch"]!=34 or member.get("sampler")):
+                raise ValueError("Switch/tera offsets are e34 weights under their own identity")
+        elif member.get("observationAlias") is not None:
+            from format_alias import ALIAS_ID, POLICY_ID
+            if (member["observationAlias"]!=ALIAS_ID or identity!=POLICY_ID
+                    or member["sha256"]!=BASE_SHA or member["epoch"]!=34 or member.get("sampler")):
+                raise ValueError("The format alias is e34 weights under its own identity")
         elif member["sha256"]==BASE_SHA:
             if identity!="metamon:Kakuna:epoch34" or member["epoch"]!=34:
                 raise ValueError("Base weights require the incumbent identity")

@@ -33,6 +33,21 @@ def read_shard_statistics(path, previous):
     return value, None
 
 
+def replace_with_retry(source, target, tries=10, delay=0.02, sleep=time.sleep):
+    """Atomic replace that survives a concurrent reader on Windows.
+
+    The native stage runner reads the parent's throughput.json with open(), which does not grant
+    FILE_SHARE_DELETE, so a replace landing mid-read raises PermissionError and once killed a
+    collection stage after 19 completed games. Retry briefly; re-raise if the target stays locked.
+    """
+    for attempt in range(1, tries+1):
+        try:
+            source.replace(target);return attempt
+        except PermissionError:
+            if attempt>=tries:raise
+            sleep(delay*attempt)
+
+
 def validate_collection_slots(rows, families, models):
     """Explicit collection uses the paired runner's slot shape, without its analysis arms."""
     if not isinstance(rows, list) or not rows:
@@ -58,6 +73,14 @@ def validate_collection_slots(rows, families, models):
     return rows  # Preserve declared split/opponentGroup and other prospective metadata.
 
 
+def progress_subset(registered, subset):
+    """A block runs an explicit, unique subset of the panel's registered progress slots."""
+    if (not isinstance(subset,list) or not subset or len({s["id"] for s in subset})!=len(subset)
+            or any(s not in registered for s in subset)):
+        raise ValueError("Progress slot subset must be unique registered slots")
+    return subset
+
+
 def freeze_runtime(runtime,dependencies):
     """Retain the same worker/simulator implementation for every queued attempt."""
     root = Path(__file__).resolve().parents[2]
@@ -68,12 +91,12 @@ def freeze_runtime(runtime,dependencies):
                      "scripts/uu_selfplay/collection_sweep.py","scripts/uu_selfplay/gpu_job.py",
                      "scripts/uu_selfplay/batch_parity.py","scripts/uu_selfplay/freeze_pile.py","scripts/metamon-worker.py","vendor/metamon/assemble.py",
                      "scripts/uu_selfplay/batch_collect.mts","scripts/uu_selfplay/batch_client.py",
-                     "scripts/uu_selfplay/candidate_seat.ts","scripts/uu_selfplay/candidate_worker.py",
+                     "scripts/uu_selfplay/candidate_seat.ts","scripts/uu_selfplay/rename_retry.ts","scripts/uu_selfplay/candidate_worker.py",
                      "scripts/uu_selfplay/export_candidate.py","scripts/uu_selfplay/source-pins.json",
                      "scripts/uu_selfplay/progress_eval.py","scripts/uu_eval/analyze.py","scripts/uu_eval/spec.py","scripts/uu_eval/verify_native.ts",
                      "scripts/uu_selfplay/batch_server.py","scripts/uu_selfplay/batched_inference.py",
                      "scripts/uu_selfplay/ensemble_policy.py","scripts/uu_eval/ensemble.py",
-                     "scripts/uu_selfplay/soft_policy.py",
+                     "scripts/uu_selfplay/soft_policy.py","scripts/uu_selfplay/format_alias.py","scripts/uu_selfplay/switch_tera_offsets.py","scripts/uu_selfplay/actor_residual.py","scripts/uu_selfplay/actor_ensemble.py",
                      "scripts/uu_selfplay/filter_families.py",
                      "scripts/metamon_port/action_probs.py",
                      "scripts/metamon_port/lead_model.py",
@@ -116,6 +139,8 @@ def main():
     p.add_argument("--purpose",choices=["selfplay","progress"],default="selfplay")
     p.add_argument("--collection-slots",type=Path,help="Explicit self-play slot IDs/families/models/policySeed")
     p.add_argument("--progress-repetitions",type=int,default=1)
+    p.add_argument("--progress-slots",type=Path,help="registered subset of the panel's progress slots, in order")
+    p.add_argument("--decision-trace",action="store_true")
     p.add_argument("--cleanup-deadline-ms",type=int)
     p.add_argument("--match-timeout-ms",type=int,default=1200000)
     p.add_argument("--progress-censor-max-fraction",type=float)
@@ -158,6 +183,7 @@ def main():
         if a.baseline not in names or a.baseline==focal or a.temperatures!=[1.]:
             raise ValueError("Progress requires a distinct declared baseline and temperature 1")
         progress_slots = slots(json.loads(a.panel.read_text()),focal,a.baseline,a.seed,a.progress_repetitions)
+        if a.progress_slots:progress_slots = progress_subset(progress_slots,json.loads(a.progress_slots.read_bytes()))
         a.games = len(progress_slots)
     if collection_slots is not None:
         validate_collection_slots(collection_slots,
@@ -209,7 +235,7 @@ def main():
         "--max-batch",str(min(64,total_concurrency*2)),"--backend",a.backend,
         "--policies",str(out/"policies.json"),
         *(["--mlx-configs",str(out/"mlx-configs.json")] if a.mlx_configs else []),
-        "--purpose",a.purpose,
+        "--purpose",a.purpose,*(["--decision-trace"] if a.decision_trace else []),
         *(["--lead-checkpoint",str(a.lead_checkpoint.resolve()),"--lead-sha256",a.lead_sha256] if a.lead_checkpoint else []),
         *(["--source",str(a.source)] if a.source is not None else [])],stdout=log,stderr=subprocess.STDOUT)
     processes, logs, shards = [], [], []
@@ -251,7 +277,7 @@ def main():
                 "gamesPerHour":totals["completed"]*3600/wall,"simulatorWorkers":a.simulator_workers,
                 "concurrencyPerWorker":a.concurrency,"exitCodes":codes,
                 "statisticsReadErrors":statistics_errors,"unreadableStatistics":unreadable},indent=2))
-            (out/"throughput.tmp").replace(out/"throughput.json")
+            replace_with_retry(out/"throughput.tmp",out/"throughput.json")
             if all(code is not None for code in codes):
                 # Client exit can precede the server's final replay/sidecar write.
                 # A completed run requires both POVs durably closed before unload.

@@ -10,6 +10,8 @@ import Showdown from 'pokemon-showdown';
 import Native from 'pokemon-showdown/dist/sim/battle.js';
 const { Battle, PRNG, Teams, TeamValidator } = Showdown;
 const SIDES=['p1','p2'];
+/** The worker process is dead, hung or out of step: nothing after this is a valid continuation of that worker. */
+export class WorkerError extends Error {}
 export const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
 const write=(p,x)=>fs.writeFileSync(p,typeof x==='string'?x:JSON.stringify(x,null,2)+'\n',{flag:'wx',mode:0o600});
 export function legalChoices(r) {
@@ -64,14 +66,14 @@ export function workerPayload(r,expectedId) {
   const {id,ok,...payload}=r;return payload;
 }
 export class Worker {
-  constructor(launch,side,out) {
-    this.serial=0;this.pending=null;this.stderr=fs.openSync(path.join(out,side+'-worker.log'),'wx');
+  constructor(launch,side,out,logName=side+'-worker.log') {
+    this.serial=0;this.pending=null;this.stderr=fs.openSync(path.join(out,logName),'wx');
     this.proc=spawn(launch.command,[...launch.args,'--side',side],{env:{...process.env,...launch.env},stdio:['pipe','pipe',this.stderr]});
-    this.done=new Promise(resolve=>this.proc.once('exit',(code,signal)=>{this.exit={code,signal};if(this.pending){clearTimeout(this.pending.timer);this.pending.reject(Error(`Worker exited ${code}/${signal}`));this.pending=null;}resolve(this.exit);}));
-    createInterface({input:this.proc.stdout}).on('line',line=>{try {const r=JSON.parse(line);if(!this.pending||r.id!==this.serial)throw Error('RPC identity mismatch');const p=this.pending;this.pending=null;clearTimeout(p.timer);try{p.resolve(workerPayload(r,this.serial));}catch(e){p.reject(e);}}catch(e){this.pending?.reject(e);}});
+    this.done=new Promise(resolve=>this.proc.once('exit',(code,signal)=>{this.exit={code,signal};if(this.pending){clearTimeout(this.pending.timer);this.pending.reject(new WorkerError(`Worker exited ${code}/${signal}`));this.pending=null;}resolve(this.exit);}));
+    createInterface({input:this.proc.stdout}).on('line',line=>{try {const r=JSON.parse(line);if(!this.pending||r.id!==this.serial)throw new WorkerError('RPC identity mismatch');const p=this.pending;this.pending=null;clearTimeout(p.timer);try{p.resolve(workerPayload(r,this.serial));}catch(e){p.reject(e);}}catch(e){this.pending?.reject(e);}});
     this.proc.on('error',e=>this.pending?.reject(e));
   }
-  rpc(op,data={}) {if(this.pending||this.exit)throw Error('Invalid worker lifecycle');return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{reject(Error('Worker RPC timeout'));this.proc.kill('SIGTERM');},120000);this.pending={resolve,reject,timer};this.proc.stdin.write(JSON.stringify({id:++this.serial,op,...data})+'\n');});}
+  rpc(op,data={}) {if(this.pending||this.exit)throw new WorkerError(`Invalid worker lifecycle (${this.exit?`exited ${this.exit.code}/${this.exit.signal}`:'request pending'})`);return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{reject(new WorkerError('Worker RPC timeout'));this.proc.kill('SIGTERM');},120000);this.pending={resolve,reject,timer};this.proc.stdin.write(JSON.stringify({id:++this.serial,op,...data})+'\n');});}
   async close(){if(!this.exit&&!this.proc.stdin.writableEnded)this.proc.stdin.end();const timer=setTimeout(()=>this.proc.kill('SIGKILL'),10000);await this.done;clearTimeout(timer);fs.closeSync(this.stderr);}
 }
 export class Session {

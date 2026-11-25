@@ -5,12 +5,11 @@ adds one reply field `leadModel` to a successful team-preview propose reply:
   {"status": "ok", "checkpointSha256": SHA256, "leadProbabilities": [p(slot 1), ..., p(slot 6)], "inferenceMs": ms}
   {"status": "unavailable", "reason": REASON, "checkpointSha256": SHA256}
 REASON: checkpoint_missing | checkpoint_mismatch | load_failed | opponent_not_6 | team_unmatched | inference_failed.
-Slots are the request's party order (Showdown's `/team` digits). The model imitates rated human leads (val top-1 44.0%,
-test 37.1%; tmp/uu-lead-20261023/receipt.json); it is not evidence of winning more.
+Slots are the request's party order (Showdown's `/team` digits). The model imitates rated human leads (held-out top-1
+accuracy about 37%); it is not evidence of winning more.
 
 Inference uses the pinned live fork's own TeamPreviewModel.predict_lead (upstream preview.py) with battle_format=None,
-verified equal to the training fork's gen9uu path on 300 POVs (tmp/uu-lead-20261023/pinned-equivalence.json, max diff
-0.0), so nothing from the unpinned patched preview.py is imported. Inputs follow UniversalState.from_Battle: our names
+which matches the training fork's gen9uu path exactly on a 300-POV check, so nothing from the unpinned patched preview.py is imported. Inputs follow UniversalState.from_Battle: our names
 keep the forme (arcaninehisui), opponent names are base species (arcanine), as in the training data.
 
 install(worker, checkpoint) patches only check_runtime (loads the checkpoint once, right after the runtime/provenance
@@ -66,13 +65,22 @@ def preview_inputs(battle, request):
     """Request-slot-ordered UniversalPokemon for our team and base-species names for the opponent's preview."""
     from metamon.backend.replay_parser.str_parsing import pokemon_name
     from metamon.interface import UniversalPokemon
+    from poke_env.data import GenData
+    dex = GenData.from_gen(battle.gen).pokedex
+
+    def species_id(name):
+        # The battle stores a cosmetic forme (request "Gastrodon-East") as its dex entry's species (gastrodon), so both
+        # sides go through the same dex lookup; every other forme is its own entry and stays distinct.
+        key = pokemon_name(name)
+        return pokemon_name(dex[key]["name"]) if key in dex else key
+
     opponents = [pokemon_name(p.base_species) for p in battle.teampreview_opponent_team if p is not None]
     if len(opponents) != 6:
         return None, None, "opponent_not_6"
     team = []
     for mon in request["side"]["pokemon"]:
-        species = pokemon_name(str(mon.get("details", "")).split(",")[0])
-        matches = [p for p in battle.team.values() if pokemon_name(p.species) == species]
+        species = species_id(str(mon.get("details", "")).split(",")[0])
+        matches = [p for p in battle.team.values() if species_id(p.species) == species]
         if len(matches) != 1:
             return None, None, "team_unmatched"
         team.append(UniversalPokemon.from_Pokemon(matches[0]))

@@ -106,13 +106,17 @@ for (const [i, chunk] of chunks.entries()) {
   if (request.wait) { waits++; continue; }
   const result = r.body.results[0];
   const identity = result.identity ?? result.current?.identity;
-  const ev = await post("/v1/evaluate", { sessionId, identity, historyRevision: r.body.historyRevision });
-  if (ev.code !== 200) throw new Error(`evaluate rqid ${request.rqid}: ${ev.code} ${JSON.stringify(ev.body).slice(0, 400)}`);
+  // /v1/evaluate is staged: ask again after each returned stage until the final envelope.
+  let ev: any = { body: { stage: null, final: false } };
+  for (let n = 0; !ev.body.final; n++) {
+    ev = await post("/v1/evaluate", { sessionId, identity, historyRevision: r.body.historyRevision, ...(ev.body.stage ? { after: ev.body.stage } : {}) });
+    if (ev.code !== 200 || n > 20) throw new Error(`evaluate rqid ${request.rqid}: ${ev.code} ${JSON.stringify(ev.body).slice(0, 400)}`);
+  }
   const envelope = ev.body.envelope;
   const asked = Date.now();
   let advice: any;
   for (const deadline = Date.now() + 240_000; ;) {
-    advice = (await post("/v1/metamon/advice", { sessionId, identity, historyRevision: r.body.historyRevision, resultHash: envelope.resultHash })).body.metamonAdvice;
+    advice = (await post("/v1/metamon/advice", { sessionId, identity, historyRevision: r.body.historyRevision })).body.metamonAdvice;
     if (advice?.status !== "warming" || Date.now() > deadline) break;
     await new Promise((res) => setTimeout(res, 50));
   }

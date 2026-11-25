@@ -41,9 +41,18 @@ Snapshot/provider endpoints remain for existing manual analysis and tools, label
 
 ## Providers
 
-- `mock`
-- `codex`
-- `claude`
+Providers back the legacy `POST /api/analyze` endpoint and the `npm run smoke:*` checks; the extension does not call them. Each runs a locally installed, signed-in CLI, except `mock`, which returns a canned response without external calls.
+
+| Provider | CLI (override) | Default model (override) |
+|---|---|---|
+| `codex`, the default (`DEFAULT_PROVIDER`) | `codex` (`CODEX_BIN`) | `gpt-5.4-mini` (`DEFAULT_CODEX_MODEL`) |
+| `claude` | `claude` (`CLAUDE_BIN`) | `sonnet` (`DEFAULT_CLAUDE_MODEL`) |
+| `gemini` | `gemini` (`GEMINI_BIN`) | `gemini-3-flash-preview` (`DEFAULT_GEMINI_MODEL`) |
+| `mock` | none | none |
+
+```bash
+npm run smoke:mock    # also smoke:codex, smoke:claude and smoke:gemini
+```
 
 ## Battle-agent
 

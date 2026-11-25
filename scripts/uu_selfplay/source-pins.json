@@ -2,10 +2,14 @@
   "metamon": {
     "fork": "vendor/metamon",
     "upstream": "0a00a759c9a4382a2877088d828302ec294a05a5",
-    "tree_sha256": "641b523a1b690e648d3c554eefd7f1897a79defd67341043d18c4350f8f0437a",
+    "tree_sha256": "ead877988295461761aa3d931a1b83319eaafd3cf5c8903bd19c8fae63b61151",
     "files": 202
   },
   "amago": {
     "amago/experiment.py": "ca109f8f9041baafe1228859c9cab56b29a1e9cd4be1feb99b0174bcc94566c1"
+  },
+  "worker": {
+    "path": "scripts/metamon-worker.py",
+    "sha256": "3cf49344340d502f926bee4b4248d760cce6abb66a50daf7371e154659ea6683"
   }
 }
